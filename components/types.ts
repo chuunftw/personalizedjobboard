@@ -62,33 +62,36 @@ export type ManualApplicationInput = {
   date: string
 }
 
-export const ROLE_FAMILIES = [
-  'Software engineering',
-  'Data and ML',
-  'Product',
-  'Design',
-  'Security',
-  'Infrastructure',
-  'Research',
-  'Operations',
-] as const
+export type FilterOption = {
+  value: string
+  label: string
+}
 
-export const EXPERIENCE_LEVELS = [
-  'Intern',
-  'New grad',
-  'Junior',
-  'Mid',
-  'Senior',
-  'Staff',
-] as const
+export const ROLE_FAMILIES: readonly FilterOption[] = [
+  { value: 'software', label: 'Software engineering' },
+  { value: 'data', label: 'Data' },
+  { value: 'ml', label: 'ML / AI' },
+  { value: 'devops', label: 'DevOps / Infrastructure' },
+  { value: 'security', label: 'Security' },
+  { value: 'product', label: 'Product' },
+  { value: 'design', label: 'Design' },
+]
 
-export const EMPLOYMENT_TYPES = [
-  'Full-time',
-  'Part-time',
-  'Internship',
-  'Contract',
-  'Co-op',
-] as const
+export const EXPERIENCE_LEVELS: readonly FilterOption[] = [
+  { value: 'intern', label: 'Intern' },
+  { value: 'entry', label: 'Entry / New grad' },
+  { value: 'senior', label: 'Senior' },
+  { value: 'staff', label: 'Staff / Principal' },
+  { value: 'lead', label: 'Lead' },
+]
+
+export const EMPLOYMENT_TYPES: readonly FilterOption[] = [
+  { value: 'full-time', label: 'Full-time' },
+  { value: 'part-time', label: 'Part-time' },
+  { value: 'internship', label: 'Internship' },
+  { value: 'contract', label: 'Contract' },
+  { value: 'co-op', label: 'Co-op' },
+]
 
 export const WORK_MODES = ['Remote', 'Hybrid', 'On-site'] as const
 
@@ -97,13 +100,21 @@ export const CURRENCIES = ['USD', 'CAD', 'EUR', 'GBP', 'AUD'] as const
 export const PAY_PERIODS = ['hour', 'month', 'year'] as const
 
 export const APPLICATION_STATUSES = [
-  'Queued',
-  'Applied',
-  'Under review',
-  'Interview',
-  'Offer',
-  'Withdrawn',
-  'Rejected',
+  'queued',
+  'prepared',
+  'needs_handoff',
+  'needs_answers',
+  'submitting',
+  'uncertain',
+  'failed',
+  'applied',
+  'received',
+  'viewed',
+  'assessment',
+  'interview',
+  'offer',
+  'withdrawn',
+  'rejected',
 ] as const
 
 export const PROVIDERS = [

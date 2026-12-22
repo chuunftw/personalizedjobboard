@@ -1,5 +1,11 @@
 import type { Application, Attention, Job } from '../core/types'
-import type { BoardFilters } from './types'
+import {
+  type BoardFilters,
+  EMPLOYMENT_TYPES,
+  EXPERIENCE_LEVELS,
+  type FilterOption,
+  ROLE_FAMILIES,
+} from './types'
 
 export function safeHref(raw?: string | null): string | undefined {
   if (!raw) return undefined
@@ -198,7 +204,11 @@ export function filterApplications(
   return applications
     .filter((app) => {
       if (source && app.job.source.toLowerCase() !== source) return false
-      if (status && app.status.toLowerCase() !== status) return false
+      if (status) {
+        const appStatus = app.status.trim().toLowerCase()
+        const appOutcome = (app.outcome ?? '').trim().toLowerCase()
+        if (appStatus !== status && appOutcome !== status) return false
+      }
       if (datePrefix) {
         const updatedDay = app.updated.slice(0, 10)
         if (updatedDay !== datePrefix) return false
@@ -356,6 +366,113 @@ export function isSingleOptionAction(item: Attention): boolean {
 
 export function isMultiOptionAction(item: Attention): boolean {
   return Array.isArray(item.options) && item.options.length > 1
+}
+
+export function formatFilterOptionLabel(
+  options: readonly FilterOption[],
+  value: string,
+): string {
+  const norm = value.trim().toLowerCase()
+  const found = options.find((opt) => opt.value.toLowerCase() === norm)
+  return found ? found.label : titleizeKey(value)
+}
+
+export function formatFamilyLabel(value: string): string {
+  return formatFilterOptionLabel(ROLE_FAMILIES, value)
+}
+
+export function formatLevelLabel(value: string): string {
+  return formatFilterOptionLabel(EXPERIENCE_LEVELS, value)
+}
+
+export function formatEmploymentLabel(value: string): string {
+  return formatFilterOptionLabel(EMPLOYMENT_TYPES, value)
+}
+
+const APPLICATION_STATUS_LABELS: Record<string, string> = {
+  queued: 'Queued',
+  prepared: 'Prepared',
+  needs_handoff: 'Needs handoff',
+  needs_answers: 'Needs answers',
+  submitting: 'Submitting',
+  uncertain: 'Uncertain',
+  failed: 'Failed',
+  applied: 'Applied',
+  received: 'Received',
+  viewed: 'Viewed',
+  assessment: 'Assessment',
+  interview: 'Interview',
+  offer: 'Offer',
+  withdrawn: 'Withdrawn',
+  rejected: 'Rejected',
+  'under review': 'Under review',
+}
+
+export function humanizeApplicationStatus(status: string): string {
+  const key = status.trim().toLowerCase()
+  return APPLICATION_STATUS_LABELS[key] ?? titleizeKey(status)
+}
+
+export function applicationStatusTone(status: string): string {
+  const key = status.trim().toLowerCase()
+  if (key === 'offer' || key === 'interview' || key === 'assessment') return 'ok'
+  if (key === 'rejected' || key === 'withdrawn' || key === 'failed') return 'danger'
+  if (
+    key === 'queued' ||
+    key === 'prepared' ||
+    key === 'submitting' ||
+    key === 'uncertain' ||
+    key === 'needs_handoff' ||
+    key === 'needs_answers'
+  ) {
+    return 'warn'
+  }
+  return ''
+}
+
+export function dedupeStatusOptions(
+  base: readonly string[],
+  applications: Application[],
+): FilterOption[] {
+  const seen = new Set<string>()
+  const result: FilterOption[] = []
+  const push = (raw?: string) => {
+    if (!raw) return
+    const value = raw.trim().toLowerCase()
+    if (!value || seen.has(value)) return
+    seen.add(value)
+    result.push({ value, label: humanizeApplicationStatus(value) })
+  }
+  for (const item of base) push(item)
+  for (const app of applications) {
+    push(app.status)
+    push(app.outcome)
+  }
+  return result
+}
+
+const SOURCE_LABELS: Record<string, string> = {
+  fixture: 'Fixture',
+  pasted: 'Pasted',
+  manual: 'Manual',
+  email: 'Email',
+  linkedin: 'LinkedIn',
+  indeed: 'Indeed',
+  greenhouse: 'Greenhouse',
+  lever: 'Lever',
+  ashby: 'Ashby',
+}
+
+export function humanizeSource(source?: string): string {
+  if (!source) return 'Unknown'
+  const key = source.trim().toLowerCase()
+  return SOURCE_LABELS[key] ?? source
+}
+
+export function filterDisplayReasons(reasons: string[] | undefined, score?: number): string[] {
+  if (!reasons || reasons.length === 0) return []
+  if (typeof score !== 'number') return reasons
+  return reasons.filter((r) => !/^(?:keyword|semantic)\s+rank\s*:/i.test(r.trim()))
 }
 
 export function attentionPlaceholder(action: string): string {

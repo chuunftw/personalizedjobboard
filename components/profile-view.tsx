@@ -149,7 +149,7 @@ export function ProfileView() {
       <header className="page-header">
         <div>
           <h1 className="page-title">Profile</h1>
-          <p className="page-subtitle">Documents, verified facts, and saved answers.</p>
+          <p className="page-subtitle">Documents, verified facts, and saved answers</p>
         </div>
         <div className="header-actions">
           <WorkerStatusBadge />
@@ -184,7 +184,7 @@ export function ProfileView() {
                   Source documents
                 </h2>
                 <p className="field-hint" style={{ margin: '4px 0 0' }}>
-                  Resumes, transcripts, or notes.
+                  Resumes, transcripts, or notes
                 </p>
               </div>
               <span className="nav-count">{draft.files.length}</span>
@@ -218,7 +218,7 @@ export function ProfileView() {
                 {uploading ? 'Uploading files' : 'Drag and drop files here, or click to browse'}
               </div>
               <div className="field-hint">
-                Multiple files supported.
+                Multiple files supported
               </div>
               <input
                 ref={fileInputRef}
@@ -325,7 +325,7 @@ export function ProfileView() {
                   Profile facts
                 </h2>
                 <p className="field-hint" style={{ margin: '4px 0 0' }}>
-                  Verified facts are included in packets.
+                  Verified facts are included in packets
                 </p>
               </div>
               <span className="nav-count">
@@ -408,7 +408,7 @@ export function ProfileView() {
                       <button
                         type="button"
                         className="btn btn-quiet btn-sm"
-                        aria-label="Remove fact"
+                        aria-label={`Remove fact: ${fact.text.slice(0, 40)}`}
                         onClick={() => removeFact(fact.id)}
                       >
                         <TrashIcon size={14} />
@@ -428,7 +428,7 @@ export function ProfileView() {
                   Saved answers
                 </h2>
                 <p className="field-hint" style={{ margin: '4px 0 0' }}>
-                  Reused on matching application questions.
+                  Reused on matching application questions
                 </p>
               </div>
               <span className="nav-count">{answerEntries.length}</span>

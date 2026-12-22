@@ -2,19 +2,26 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createBoardClient, BoardApiError } from '../components/board-api'
 import {
+  applicationStatusTone,
   attentionLinkLabel,
   attentionPlaceholder,
   countActiveFilters,
+  dedupeStatusOptions,
   descriptionExcerpt,
   filterApplications,
+  filterDisplayReasons,
   formatAge,
   formatCountdown,
+  formatFamilyLabel,
+  formatLevelLabel,
   formatMinPayChip,
   formatPay,
   getGmailLink,
   groupAttention,
+  humanizeApplicationStatus,
   humanizeAttentionAction,
   humanizeAttentionOption,
+  humanizeSource,
   isMultiOptionAction,
   isSingleOptionAction,
   jobsSignature,
@@ -23,6 +30,7 @@ import {
   splitLines,
   toggleListValue,
 } from '../components/format'
+import { APPLICATION_STATUSES, EMPLOYMENT_TYPES, EXPERIENCE_LEVELS, ROLE_FAMILIES } from '../components/types'
 import { createMockBoardHandler, createSyntheticBoardState } from './ui-mock'
 
 test('safeHref permits http, https, and single-slash relative paths only', () => {
@@ -68,13 +76,73 @@ test('filter helpers toggle values, split lists, and count active fields', () =>
   assert.deepEqual(splitLines('https://a.example\r\n\nhttps://b.example\n'), ['https://a.example', 'https://b.example'])
   assert.equal(
     countActiveFilters({
-      families: ['Software engineering'],
+      families: ['software'],
       modes: ['Remote'],
       minPay: 30,
       allowUnknown: false,
       strict: true,
     }),
     5,
+  )
+})
+
+test('filter option values match canonical discovery taxonomy with separate data and ml', () => {
+  assert.deepEqual(
+    ROLE_FAMILIES.map((opt) => opt.value),
+    ['software', 'data', 'ml', 'devops', 'security', 'product', 'design'],
+  )
+  assert.deepEqual(
+    EXPERIENCE_LEVELS.map((opt) => opt.value),
+    ['intern', 'entry', 'senior', 'staff', 'lead'],
+  )
+  assert.deepEqual(
+    EMPLOYMENT_TYPES.map((opt) => opt.value),
+    ['full-time', 'part-time', 'internship', 'contract', 'co-op'],
+  )
+  assert.equal(formatFamilyLabel('software'), 'Software engineering')
+  assert.equal(formatFamilyLabel('data'), 'Data')
+  assert.equal(formatFamilyLabel('ml'), 'ML / AI')
+  assert.equal(formatLevelLabel('entry'), 'Entry / New grad')
+})
+
+test('filterApplications matches status against both status and outcome and dedupes casing', () => {
+  const state = createSyntheticBoardState(Date.parse('2026-12-22T12:00:00.000Z'))
+  const apps = [
+    ...state.applications,
+    {
+      id: 'app-offer',
+      job: state.jobs[2],
+      status: 'applied',
+      outcome: 'offer',
+      updated: '2026-12-22T10:00:00.000Z',
+      events: [],
+    },
+  ]
+
+  const byOutcome = filterApplications(apps, { status: 'offer' })
+  assert.equal(byOutcome.length, 1)
+  assert.equal(byOutcome[0].id, 'app-offer')
+
+  const options = dedupeStatusOptions(APPLICATION_STATUSES, [
+    ...apps,
+    { ...apps[0], id: 'dup', status: 'Interview' },
+    { ...apps[0], id: 'dup2', status: 'interview' },
+  ])
+  assert.equal(options.filter((opt) => opt.value === 'interview').length, 1)
+  assert.equal(humanizeApplicationStatus('needs_handoff'), 'Needs handoff')
+  assert.equal(applicationStatusTone('needs_handoff'), 'warn')
+  assert.equal(applicationStatusTone('uncertain'), 'warn')
+  assert.equal(applicationStatusTone('failed'), 'danger')
+  assert.equal(applicationStatusTone('assessment'), 'ok')
+  assert.equal(applicationStatusTone('received'), '')
+  assert.equal(humanizeSource('fixture'), 'Fixture')
+  assert.deepEqual(
+    filterDisplayReasons(['Keyword rank: 91/100', 'TypeScript match'], 91),
+    ['TypeScript match'],
+  )
+  assert.deepEqual(
+    filterDisplayReasons(['Keyword rank: 91/100', 'TypeScript match'], undefined),
+    ['Keyword rank: 91/100', 'TypeScript match'],
   )
 })
 

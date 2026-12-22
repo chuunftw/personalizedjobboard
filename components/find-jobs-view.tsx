@@ -1,18 +1,24 @@
 'use client'
 
 import Link from 'next/link'
-import { useCallback, useMemo, useState } from 'react'
+import { useCallback, useMemo, useRef, useState } from 'react'
 import type { Job, Packet } from '../core/types'
 import { WorkerStatusBadge } from './app-shell'
 import { useBoard } from './board-context'
 import { DescriptionPopover } from './description-popover'
 import {
   countActiveFilters,
+  filterDisplayReasons,
   formatAge,
+  formatEmploymentLabel,
+  formatFamilyLabel,
+  formatLevelLabel,
   formatMinPayChip,
   formatPay,
   groupAttention,
+  humanizeApplicationStatus,
   humanizeAttentionAction,
+  humanizeSource,
   isDueUrgent,
   splitCommaList,
   toggleListValue,
@@ -44,19 +50,19 @@ function buildFilterChips(filters: BoardFilters): FilterChip[] {
   const chips: FilterChip[] = []
   for (const family of filters.families ?? []) {
     chips.push({
-      label: family,
+      label: formatFamilyLabel(family),
       clear: (f) => ({ ...f, families: (f.families ?? []).filter((v) => v !== family) }),
     })
   }
   for (const level of filters.levels ?? []) {
     chips.push({
-      label: level,
+      label: formatLevelLabel(level),
       clear: (f) => ({ ...f, levels: (f.levels ?? []).filter((v) => v !== level) }),
     })
   }
   for (const emp of filters.employment ?? []) {
     chips.push({
-      label: emp,
+      label: formatEmploymentLabel(emp),
       clear: (f) => ({ ...f, employment: (f.employment ?? []).filter((v) => v !== emp) }),
     })
   }
@@ -161,6 +167,7 @@ export function FindJobsView() {
   const [activePacket, setActivePacket] = useState<Packet | null>(null)
   const [packetLoading, setPacketLoading] = useState(false)
   const [submitting, setSubmitting] = useState(false)
+  const previewSeqRef = useRef(0)
 
   const savedSet = useMemo(() => new Set(state?.saved ?? []), [state?.saved])
   const appliedJobIds = useMemo(
@@ -234,15 +241,24 @@ export function FindJobsView() {
 
   const openPreview = useCallback(
     async (job: Job) => {
+      const seq = ++previewSeqRef.current
       setActiveJob(job)
       setActivePacket(null)
       setPacketLoading(true)
       const packet = await previewPacket(job.id)
+      if (seq !== previewSeqRef.current) return
       setActivePacket(packet)
       setPacketLoading(false)
     },
     [previewPacket],
   )
+
+  const closePreview = useCallback(() => {
+    previewSeqRef.current += 1
+    setActiveJob(null)
+    setActivePacket(null)
+    setPacketLoading(false)
+  }, [])
 
   const handleSubmitPacket = useCallback(
     async (jobId: string, packetId: string) => {
@@ -266,7 +282,7 @@ export function FindJobsView() {
       <header className="page-header">
         <div>
           <h1 className="page-title">Find jobs</h1>
-          <p className="page-subtitle">Open roles and application packets.</p>
+          <p className="page-subtitle">Open roles and application packets</p>
         </div>
         <div className="header-actions">
           <WorkerStatusBadge />
@@ -332,7 +348,7 @@ export function FindJobsView() {
             <span className="field-label">Published description (optional)</span>
             <textarea
               className="textarea"
-              placeholder="Published role summary (if fetching fails)"
+              placeholder="Paste the published role summary (URLs are not fetched)"
               value={pasteDescription}
               onChange={(e) => setPasteDescription(e.target.value)}
             />
@@ -367,7 +383,7 @@ export function FindJobsView() {
                   id="job-search-input"
                   className="input"
                   type="search"
-                  placeholder="Try: remote backend internships in Canada paying at least 35/hr"
+                  placeholder="Search roles, e.g. remote TypeScript intern"
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
                 />
@@ -444,17 +460,21 @@ export function FindJobsView() {
                     <span className="field-label">Role families</span>
                     <div className="checkbox-grid">
                       {ROLE_FAMILIES.map((family) => {
-                        const checked = (draftFilters.families ?? []).includes(family)
+                        const checked = (draftFilters.families ?? []).some(
+                          (v) => v.toLowerCase() === family.value,
+                        )
                         return (
-                          <label key={family} className={`check-chip${checked ? ' selected' : ''}`}>
+                          <label key={family.value} className={`check-chip${checked ? ' selected' : ''}`}>
                             <input
                               type="checkbox"
                               checked={checked}
                               onChange={() =>
-                                updateFilter({ families: toggleListValue(draftFilters.families, family) })
+                                updateFilter({
+                                  families: toggleListValue(draftFilters.families, family.value),
+                                })
                               }
                             />
-                            <span>{family}</span>
+                            <span>{family.label}</span>
                           </label>
                         )
                       })}
@@ -467,17 +487,21 @@ export function FindJobsView() {
                     <span className="field-label">Experience levels</span>
                     <div className="checkbox-grid">
                       {EXPERIENCE_LEVELS.map((level) => {
-                        const checked = (draftFilters.levels ?? []).includes(level)
+                        const checked = (draftFilters.levels ?? []).some(
+                          (v) => v.toLowerCase() === level.value,
+                        )
                         return (
-                          <label key={level} className={`check-chip${checked ? ' selected' : ''}`}>
+                          <label key={level.value} className={`check-chip${checked ? ' selected' : ''}`}>
                             <input
                               type="checkbox"
                               checked={checked}
                               onChange={() =>
-                                updateFilter({ levels: toggleListValue(draftFilters.levels, level) })
+                                updateFilter({
+                                  levels: toggleListValue(draftFilters.levels, level.value),
+                                })
                               }
                             />
-                            <span>{level}</span>
+                            <span>{level.label}</span>
                           </label>
                         )
                       })}
@@ -510,17 +534,21 @@ export function FindJobsView() {
                   <span className="field-label">Employment type</span>
                   <div className="checkbox-grid">
                     {EMPLOYMENT_TYPES.map((emp) => {
-                      const checked = (draftFilters.employment ?? []).includes(emp)
+                      const checked = (draftFilters.employment ?? []).some(
+                        (v) => v.toLowerCase() === emp.value,
+                      )
                       return (
-                        <label key={emp} className={`check-chip${checked ? ' selected' : ''}`}>
+                        <label key={emp.value} className={`check-chip${checked ? ' selected' : ''}`}>
                           <input
                             type="checkbox"
                             checked={checked}
                             onChange={() =>
-                              updateFilter({ employment: toggleListValue(draftFilters.employment, emp) })
+                              updateFilter({
+                                employment: toggleListValue(draftFilters.employment, emp.value),
+                              })
                             }
                           />
-                          <span>{emp}</span>
+                          <span>{emp.label}</span>
                         </label>
                       )
                     })}
@@ -715,7 +743,7 @@ export function FindJobsView() {
               </button>
             </div>
             <span className="field-hint">
-              {searchResults !== null ? 'Showing filtered search results' : 'Ordered by latest scan'}
+              {searchResults !== null ? 'Showing filtered search results' : 'Ordered by rank'}
             </span>
           </div>
 
@@ -732,8 +760,8 @@ export function FindJobsView() {
                 </p>
                 <p className="empty-detail">
                   {tab === 'saved'
-                    ? 'Bookmark roles to keep them here.'
-                    : 'Adjust filters, paste a posting, or wait for the next scan.'}
+                    ? 'Bookmark roles to keep them here'
+                    : 'Adjust filters, paste a posting, or wait for the next scan'}
                 </p>
               </div>
             ) : (
@@ -741,6 +769,7 @@ export function FindJobsView() {
                 const isSaved = savedSet.has(job.id)
                 const isApplied = appliedJobIds.has(job.id)
                 const needsReview = Boolean(job.coverRequired || (job.questions?.length ?? 0) > 0)
+                const displayReasons = filterDisplayReasons(job.reasons, job.score)
                 return (
                   <article key={job.id} className={`job-row${job.closed ? ' closed' : ''}`}>
                     <div className="job-main">
@@ -765,7 +794,7 @@ export function FindJobsView() {
                       <div className="job-company-line">
                         <span>{job.company}</span>
                         <span aria-hidden="true">·</span>
-                        <span>{job.source}</span>
+                        <span>{humanizeSource(job.source)}</span>
                         {job.term && (
                           <>
                             <span aria-hidden="true">·</span>
@@ -775,9 +804,9 @@ export function FindJobsView() {
                         {isApplied && <span className="tag ok">Tracked</span>}
                       </div>
 
-                      {job.reasons && job.reasons.length > 0 && (
+                      {displayReasons.length > 0 && (
                         <div className="job-reasons">
-                          {job.reasons.slice(0, 4).map((reason, idx) => (
+                          {displayReasons.slice(0, 4).map((reason, idx) => (
                             <span key={`${reason}-${idx}`} className="tag">
                               {reason}
                             </span>
@@ -812,7 +841,7 @@ export function FindJobsView() {
                         disabled={Boolean(job.closed)}
                         onClick={() => void openPreview(job)}
                       >
-                        {isApplied ? 'Packet' : needsReview ? 'Review' : 'Apply'}
+                        {isApplied ? 'Packet' : needsReview ? 'Review' : 'Preview'}
                       </button>
                     </div>
                   </article>
@@ -832,7 +861,7 @@ export function FindJobsView() {
             </div>
             {attentionSummary.length === 0 ? (
               <p className="field-hint" style={{ margin: 0 }}>
-                No open items.
+                No open items
               </p>
             ) : (
               <div className="summary-list">
@@ -860,7 +889,7 @@ export function FindJobsView() {
             </div>
             {recentApplications.length === 0 ? (
               <p className="field-hint" style={{ margin: 0 }}>
-                Reviewed and added applications appear here.
+                Reviewed and added applications appear here
               </p>
             ) : (
               <div className="summary-list">
@@ -868,7 +897,7 @@ export function FindJobsView() {
                   <div key={app.id} className="summary-item">
                     <span className="summary-item-title">{app.job.company}</span>
                     <div className="summary-item-meta">
-                      <span>{app.status}</span>
+                      <span>{humanizeApplicationStatus(app.outcome || app.status)}</span>
                       <span className="mono">{formatAge(app.updated, nowMs)}</span>
                     </div>
                   </div>
@@ -886,10 +915,7 @@ export function FindJobsView() {
         submitting={submitting}
         liveMode={Boolean(state?.settings.live)}
         alreadyApplied={activeJob ? appliedJobIds.has(activeJob.id) : false}
-        onClose={() => {
-          setActiveJob(null)
-          setActivePacket(null)
-        }}
+        onClose={closePreview}
         onSubmit={handleSubmitPacket}
       />
     </>

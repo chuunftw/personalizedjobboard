@@ -1,9 +1,10 @@
 'use client'
 
-import { useEffect, useRef } from 'react'
+import { useRef } from 'react'
 import type { Job, Packet } from '../core/types'
 import { formatPay, safeHref } from './format'
 import { AlertIcon, CloseIcon, DownloadIcon, ExternalLinkIcon, FileIcon } from './icons'
+import { useDialogFocus } from './use-dialog-focus'
 
 type PacketDrawerProps = {
   job: Job | null
@@ -26,21 +27,10 @@ export function PacketDrawer({
   onClose,
   onSubmit,
 }: PacketDrawerProps) {
+  const drawerRef = useRef<HTMLDivElement>(null)
   const closeBtnRef = useRef<HTMLButtonElement>(null)
 
-  useEffect(() => {
-    if (!job) return
-    const previousFocus = document.activeElement as HTMLElement | null
-    closeBtnRef.current?.focus()
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') onClose()
-    }
-    document.addEventListener('keydown', onKeyDown)
-    return () => {
-      document.removeEventListener('keydown', onKeyDown)
-      previousFocus?.focus?.()
-    }
-  }, [job, onClose])
+  useDialogFocus(Boolean(job), drawerRef, onClose, closeBtnRef)
 
   if (!job) return null
 
@@ -56,6 +46,7 @@ export function PacketDrawer({
       }}
     >
       <div
+        ref={drawerRef}
         className="drawer"
         role="dialog"
         aria-modal="true"
