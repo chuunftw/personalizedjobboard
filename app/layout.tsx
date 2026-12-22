@@ -4,7 +4,7 @@ import { BoardProvider } from '../components/board-context'
 import './globals.css'
 
 export const metadata: Metadata = {
-  title: 'Fieldnote Board',
+  title: 'Personal Job Board',
   description: 'Local job board for finding roles, reviewing application packets, and tracking deadlines.',
 }
 

@@ -117,9 +117,7 @@ export function SettingsView() {
       <header className="page-header" style={{ marginBottom: 4 }}>
         <div>
           <h1 className="page-title">Settings</h1>
-          <p className="page-subtitle">
-            Configure default search filters, feed sources, submission safety controls, model budget, and Gmail sync.
-          </p>
+          <p className="page-subtitle">Filters, feeds, automation, budget, and Gmail.</p>
         </div>
         <div className="header-actions">
           <WorkerStatusBadge />
@@ -482,7 +480,7 @@ export function SettingsView() {
               <div className="toggle-row">
                 <div>
                   <div className="field-label">Pause worker</div>
-                  <div className="field-hint">Stops scheduled feed scans and queued submissions.</div>
+                  <div className="field-hint">Stops scans and queued submissions.</div>
                 </div>
                 <label className="checkbox-row">
                   <input
@@ -497,9 +495,7 @@ export function SettingsView() {
               <div className="toggle-row">
                 <div>
                   <div className="field-label">Live submissions (opt in)</div>
-                  <div className="field-hint">
-                    Off keeps everything in dry-run mode. Turn on only when ready to submit real applications.
-                  </div>
+                  <div className="field-hint">Off uses dry-run mode.</div>
                 </div>
                 <label className="checkbox-row">
                   <input
@@ -514,14 +510,14 @@ export function SettingsView() {
               {draft.live && (
                 <div className="banner warn" role="status" style={{ marginTop: 12, marginBottom: 4 }}>
                   <AlertIcon size={16} />
-                  <span>Live submissions are enabled. Double-check your daily cap and verified profile facts before saving.</span>
+                  <span>Live mode enabled. Check your daily cap and verified facts.</span>
                 </div>
               )}
 
               <div className="toggle-row">
                 <div>
                   <div className="field-label">Auto-apply eligible matches</div>
-                  <div className="field-hint">Enqueues roles that meet your filters up to the daily cap.</div>
+                  <div className="field-hint">Enqueues matching roles up to the daily cap.</div>
                 </div>
                 <label className="checkbox-row">
                   <input
@@ -536,7 +532,7 @@ export function SettingsView() {
               <div className="toggle-row">
                 <div>
                   <div className="field-label">Include cover letter</div>
-                  <div className="field-hint">Generate a tailored cover letter inside each packet.</div>
+                  <div className="field-hint">Generate a cover letter per packet.</div>
                 </div>
                 <label className="checkbox-row">
                   <input
@@ -551,7 +547,7 @@ export function SettingsView() {
               <div className="toggle-row">
                 <div>
                   <div className="field-label">Include CV attachment</div>
-                  <div className="field-hint">Bundle the generated CV file with drafted packets.</div>
+                  <div className="field-hint">Attach the generated CV per packet.</div>
                 </div>
                 <label className="checkbox-row">
                   <input
@@ -658,7 +654,7 @@ export function SettingsView() {
                     {gmailLastSync ? ` · Last sync ${formatDateTime(gmailLastSync)}` : ''}
                   </>
                 ) : (
-                  'Credentials are read from environment variables on the local server.'
+                  'Credentials come from server environment variables.'
                 )}
               </div>
 

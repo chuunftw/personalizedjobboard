@@ -105,7 +105,7 @@ export function PacketDrawer({
           {loading ? (
             <div className="empty-state">
               <p className="empty-title">Preparing packet preview</p>
-              <p className="empty-detail">Assembling verified profile facts and materials.</p>
+              <p className="empty-detail">Assembling verified facts and materials.</p>
             </div>
           ) : !packet ? (
             <div className="banner error" role="alert">
@@ -138,7 +138,7 @@ export function PacketDrawer({
                 </h3>
                 {packet.files.length === 0 ? (
                   <p className="field-hint" style={{ margin: 0 }}>
-                    No attached files were generated for this packet.
+                    No files attached to this packet.
                   </p>
                 ) : (
                   <div className="file-list-inline">

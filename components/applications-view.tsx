@@ -140,9 +140,7 @@ export function ApplicationsView() {
       <header className="page-header">
         <div>
           <h1 className="page-title">Applications</h1>
-          <p className="page-subtitle">
-            Track submitted packets, receipts, timelines, and status corrections in one place.
-          </p>
+          <p className="page-subtitle">Packets, receipts, and timelines.</p>
         </div>
         <div className="header-actions">
           <WorkerStatusBadge />
@@ -331,7 +329,7 @@ export function ApplicationsView() {
           <div className="empty-state">
             <p className="empty-title">No applications match</p>
             <p className="empty-detail">
-              Adjust your filters or log a manual application to keep your timeline up to date.
+              Adjust filters or add an application manually.
             </p>
           </div>
         ) : (

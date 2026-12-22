@@ -158,10 +158,11 @@ textarea {
 }
 
 .brand-name {
-  font-size: 15px;
+  font-size: 14px;
   font-weight: 600;
   letter-spacing: -0.01em;
   color: var(--text);
+  line-height: 1.2;
 }
 
 .brand-sub {
@@ -1016,6 +1017,9 @@ textarea {
   position: relative;
   display: inline-flex;
   align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .desc-info-btn {
@@ -1392,6 +1396,18 @@ textarea {
   gap: 8px;
   flex-wrap: wrap;
   padding-top: 4px;
+}
+
+.attention-select {
+  height: 32px;
+  min-height: 32px;
+  padding: 0 10px;
+  font-size: 13px;
+  line-height: 30px;
+  width: auto;
+  flex: 1 1 160px;
+  min-width: 150px;
+  max-width: 260px;
 }
 
 /* Profile Page */

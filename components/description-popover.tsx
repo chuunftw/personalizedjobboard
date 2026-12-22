@@ -5,7 +5,13 @@ import type { Job } from '../core/types'
 import { descriptionExcerpt, safeHref } from './format'
 import { ExternalLinkIcon, InfoIcon } from './icons'
 
-export function DescriptionPopover({ job }: { job: Job }) {
+export function DescriptionPopover({
+  job,
+  children,
+}: {
+  job: Job
+  children?: React.ReactNode
+}) {
   const [hovered, setHovered] = useState(false)
   const [focused, setFocused] = useState(false)
   const [pinned, setPinned] = useState(false)
@@ -72,6 +78,7 @@ export function DescriptionPopover({ job }: { job: Job }) {
         }
       }}
     >
+      {children}
       <button
         ref={triggerRef}
         type="button"
@@ -99,7 +106,7 @@ export function DescriptionPopover({ job }: { job: Job }) {
             <p className="desc-popover-text">{excerpt}</p>
           ) : (
             <p className="desc-popover-missing">
-              No published description excerpt is available from this source yet.
+              No description published by this source.
             </p>
           )}
           {href ? (
