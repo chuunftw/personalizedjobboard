@@ -7,7 +7,7 @@ Implements contract **C** from [CONTRACTS.md](../CONTRACTS.md): allowlisted ATS 
 From `discovery/index.ts`:
 
 - `scan(db, alerts = [], opts?) => Promise<Job[]>`
-  - Fetches allowlisted ATS feeds configured in `settings.feeds`.
+  - Fetches allowlisted ATS feeds configured in `settings.feeds` (unless `opts.alertsOnly === true`, which skips employer feeds and feed-based closure tracking so alert-only syncs do not trigger duplicate network scans).
   - Parses job leads from LinkedIn, Indeed, and generic job alert emails in `alerts`.
   - Normalizes, safely deduplicates, and persists jobs under `jobs` (by `id`).
   - Tracks freshness metadata (`firstSeen`, `lastSeen`, `seenCount`, `sources`, `feedUrls`, `closedByFeed`, `closedAt`) under `discovery_meta`.
@@ -57,9 +57,10 @@ Feed fetches enforce:
 - **Term vs. posting date**: `term` (e.g., `Summer 2027`) is extracted only from explicit season+year wording in the job title, location, or description — never derived from `posted`. `maxDays` checks `posted` only.
 - **Pay, currency, and period**: Bare `$` in clearly non-US locations is left unknown unless `USD` is explicit. Ranges (e.g., `$30 - $40/hr`) use the conservative lower bound (`30`). `"up to $X"` is not treated as guaranteed minimum pay. Cross-currency (e.g., `CAD` vs `USD`) and cross-period (e.g., `year` vs `hour`) postings are always excluded when `currency` or `period` is set.
 - **Unknown policy (`strict` vs `allowUnknown`)**:
-  - If `allowUnknown` is explicitly `true`, jobs missing a constrained field are included with an explicit disclosure reason.
-  - If `allowUnknown` is explicitly `false`, jobs missing a constrained field are excluded.
-  - Otherwise, `strict: false` implies inclusive (`allowUnknown: true`); `strict: true` or unset implies strict (`allowUnknown: false`).
+  - Explicit `strict: true` (or strict wording in the query when `interpret: true`, such as `"strictly"`, `"must pay"`, `"only jobs with listed pay/term"`) always excludes unknowns and overrides `allowUnknown: true` from preferences (with a clarification).
+  - Otherwise, if `allowUnknown` is explicitly `true`, jobs missing a constrained field are included with an explicit disclosure reason.
+  - Otherwise, if `allowUnknown` is explicitly `false`, jobs missing a constrained field are excluded.
+  - Otherwise, `strict: false` implies inclusive (`allowUnknown: true`); unset implies strict (`allowUnknown: false`).
   - Conflicting known values (e.g., wrong currency, wrong period, pay below `minPay`, wrong term, remote restricted to another region, blocked term, closed job) are always excluded regardless of `allowUnknown`.
 - **Remote regional eligibility**: When `region` is set (e.g., `US`, `CA`, `UK`, `EU`, `EMEA`, `NA`, `GLOBAL`), remote postings explicitly restricted to another region are rejected; bare `"Remote"` postings without region details are treated as unknown.
 - **Remote OR location**: Queries worded like `"remote or New York"` match either eligible remote roles OR roles in the listed location. Queries without `"remote or ..."` apply standard AND semantics.

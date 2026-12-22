@@ -666,3 +666,158 @@ test('pay parsing, ambiguity clarifications, and unknown remote region follow st
 
   db.close()
 })
+
+test('scan with alertsOnly skips employer feeds and does not close feed-backed jobs', async () => {
+  const db = openStore(':memory:')
+  put(db, 'config', 'settings', { ...defaults, feeds: ['greenhouse:willow-labs'] })
+
+  let fetchCalls = 0
+  const fetcher: FetchLike = async () => {
+    fetchCalls += 1
+    return jsonResponse({
+      jobs: [{
+        id: 501,
+        title: 'Software Engineering Intern',
+        absolute_url: 'https://boards.greenhouse.io/willow-labs/jobs/501',
+        location: { name: 'Remote - US' },
+        updated_at: '2026-12-20T10:00:00.000Z',
+        content: '<p>Summer 2027. $36/hr USD.</p>',
+      }],
+    })
+  }
+
+  const initial = await scan(db, [], { fetcher, now: '2026-12-21T00:00:00.000Z' })
+  assert.equal(fetchCalls, 1)
+  assert.equal(initial.length, 1)
+  const feedJobId = initial[0].id
+
+  const alerts: Alert[] = [{
+    id: 'al-only-1',
+    subject: 'LinkedIn Job Alert',
+    from: 'jobs-noreply@linkedin.example.com',
+    date: '2026-12-22T00:00:00.000Z',
+    body: '<a href="https://www.linkedin.com/comm/jobs/view/777123">Backend Intern - Harbor Systems - New York, NY</a> Summer 2027 $40/hr USD',
+  }]
+
+  const alertResults = await scan(db, alerts, { fetcher, alertsOnly: true, now: '2026-12-22T00:00:00.000Z' })
+  assert.equal(fetchCalls, 1)
+  assert.equal(alertResults.length, 1)
+  assert.equal(alertResults[0].source, 'linkedin')
+
+  // Feed-backed job remains open and untouched because employer feeds were skipped.
+  const storedFeedJob = get<Job>(db, 'jobs', feedJobId, initial[0])
+  assert.equal(storedFeedJob.closed, undefined)
+  assert.equal(list<Job>(db, 'jobs').length, 2)
+  db.close()
+})
+
+test('explicit strict salary and term requests override allowUnknown true from preferences', async () => {
+  const db = openStore(':memory:')
+  const now = daysAgoIso(1)
+
+  const jobs: Job[] = [
+    {
+      id: 'known-all',
+      title: 'Software Engineering Intern',
+      company: 'Willow Labs',
+      url: 'https://example.org/s1',
+      source: 'fixture',
+      location: 'Remote - US',
+      mode: 'Remote',
+      term: 'Summer 2027',
+      employment: 'internship',
+      level: 'intern',
+      pay: 36,
+      currency: 'USD',
+      period: 'hour',
+      posted: now,
+    },
+    {
+      id: 'missing-pay',
+      title: 'Software Engineering Intern',
+      company: 'Pine Systems',
+      url: 'https://example.org/s2',
+      source: 'fixture',
+      location: 'Remote - US',
+      mode: 'Remote',
+      term: 'Summer 2027',
+      employment: 'internship',
+      level: 'intern',
+      posted: now,
+    },
+    {
+      id: 'missing-currency',
+      title: 'Software Engineering Intern',
+      company: 'Cedar Tools',
+      url: 'https://example.org/s3',
+      source: 'fixture',
+      location: 'Remote - US',
+      mode: 'Remote',
+      term: 'Summer 2027',
+      employment: 'internship',
+      level: 'intern',
+      pay: 40,
+      period: 'hour',
+      posted: now,
+    },
+    {
+      id: 'missing-term',
+      title: 'Software Engineering Intern',
+      company: 'Birch Labs',
+      url: 'https://example.org/s4',
+      source: 'fixture',
+      location: 'Remote - US',
+      mode: 'Remote',
+      employment: 'internship',
+      level: 'intern',
+      pay: 40,
+      currency: 'USD',
+      period: 'hour',
+      posted: now,
+    },
+  ]
+  for (const job of jobs) put(db, 'jobs', job.id, job)
+
+  // Filter-level strict: true overrides allowUnknown: true (both interpret: false and interpret: true).
+  const strictFilterRes = await search(
+    db,
+    'software engineering intern',
+    {
+      strict: true,
+      allowUnknown: true,
+      minPay: 30,
+      currency: 'USD',
+      period: 'hour',
+      term: 'Summer 2027',
+      region: 'US',
+    },
+    false,
+  )
+  assert.deepEqual(strictFilterRes.jobs.map(j => j.id), ['known-all'])
+  assert.equal(strictFilterRes.filters.strict, true)
+  assert.equal(strictFilterRes.filters.allowUnknown, false)
+  assert.ok(strictFilterRes.clarifications.some(c => /strict mode overrides allowUnknown/i.test(c)))
+
+  // Query-level explicit strict intent overrides allowUnknown: true from preferences.
+  const strictQueryRes = await search(
+    db,
+    'strictly software engineering internships for summer 2027 paying over $30 an hour',
+    { allowUnknown: true, region: 'US' },
+    true,
+  )
+  assert.deepEqual(strictQueryRes.jobs.map(j => j.id), ['known-all'])
+  assert.equal(strictQueryRes.filters.strict, true)
+  assert.equal(strictQueryRes.filters.allowUnknown, false)
+  assert.ok(strictQueryRes.clarifications.some(c => /strict mode overrides allowUnknown/i.test(c)))
+
+  // Without strict flag or strict query wording, allowUnknown: true remains inclusive.
+  const inclusiveRes = await search(
+    db,
+    'software engineering internships for summer 2027 paying over $30 an hour',
+    { allowUnknown: true, region: 'US' },
+    true,
+  )
+  assert.equal(inclusiveRes.jobs.length, 4)
+
+  db.close()
+})
