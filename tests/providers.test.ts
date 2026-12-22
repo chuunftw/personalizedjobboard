@@ -234,7 +234,7 @@ test('gemini adapter validates fixtures, sends key in header only, and bills tho
   const model = createModel(db, {
     runId: 'run-gemini',
     now: fixedNow,
-    env: { GEMINI_API_KEY: fakeKey, GEMINI_MODEL: 'gemini-2.5-flash' },
+    env: { GEMINI_API_KEY: fakeKey },
     fetch: async (input, init) => {
       const body = String(init?.body ?? '')
       seenRequests.push({ url: String(input), headers: new Headers(init?.headers), body })
@@ -258,13 +258,16 @@ test('gemini adapter validates fixtures, sends key in header only, and bills tho
   assert.deepEqual(await model('classify', { text: 'Offer letter attached.' }), { event: 'offer' })
 
   for (const req of seenRequests) {
-    assert.equal(req.url, 'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent')
+    assert.equal(req.url, 'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent')
     assert.ok(!req.url.includes(fakeKey))
     assert.ok(!req.url.includes('?'))
     assert.equal(req.headers.get('x-goog-api-key'), fakeKey)
     const parsed = JSON.parse(req.body)
     assert.equal(parsed.generationConfig.responseMimeType, 'application/json')
     assert.ok(parsed.generationConfig.responseSchema)
+    assert.ok(parsed.generationConfig.maxOutputTokens > 0)
+    assert.equal('temperature' in parsed.generationConfig, false)
+    assert.equal('thinkingConfig' in parsed.generationConfig, false)
   }
 
   // Per call: input 1000 * 0.30 = 300 micros; output max(100+150, 1300-1000)=300 * 2.50 = 750 micros -> 1050 micros
@@ -385,7 +388,7 @@ test('provider errors classify released vs uncertain failures conservatively', a
   db.close()
 })
 
-test('missing key, insecure baseUrl, empty inputs, pricing fallbacks, and month isolation', async () => {
+test('missing key, insecure baseUrl, empty inputs, fail-closed pricing, and month isolation', async () => {
   const db = openStore(':memory:')
   setConfig(db, { provider: 'openai', monthlyUSD: 1 })
   let fetchCalls = 0
@@ -414,25 +417,46 @@ test('missing key, insecure baseUrl, empty inputs, pricing fallbacks, and month 
   assert.equal(await model('classify', { text: 'hello' }), null)
   assert.equal(fetchCalls, 0)
 
-  // Pricing fallback & rounding checks
+  // Pricing fail-closed & rounding checks
   assert.equal(usdToLimitMicros(0), 0)
   assert.equal(usdToLimitMicros(-5), 0)
   assert.equal(usdToLimitMicros(1.2345679), 1_234_567)
 
-  const unknown = resolvePrice('openai', 'unknown-future-model', {})
-  assert.equal(unknown.source, 'fallback')
-  assert.equal(unknown.inputPerMTok, 15)
-  assert.equal(unknown.outputPerMTok, 60)
+  assert.equal(resolvePrice('openai', 'unknown-future-model', {}), null)
+  assert.equal(resolvePrice('openai', 'unknown-future-model', { OPENAI_INPUT_USD_PER_MTOK: '1.0' }), null)
+  assert.equal(resolvePrice('gemini', 'gemini-2.5-flash', {}), null)
+  assert.equal(resolvePrice('gemini', 'gemini-2.5-pro', {}), null)
+  assert.equal(resolvePrice('gemini', 'gemini-3.5-flash-lite', { GEMINI_INPUT_USD_PER_MTOK: 'not-a-number' }), null)
+  assert.equal(resolvePrice('gemini', 'gemini-3.5-flash-lite', { GEMINI_OUTPUT_USD_PER_MTOK: '-1' }), null)
 
-  const badOverride = resolvePrice('gemini', 'gemini-2.5-flash', { GEMINI_INPUT_USD_PER_MTOK: 'not-a-number' })
-  assert.equal(badOverride.source, 'fallback')
-  assert.equal(badOverride.inputPerMTok, 15)
+  // gemini-3.8-flash uses conservative post-intro standard rate ($1.50 / $7.50)
+  const flash38 = resolvePrice('gemini', 'gemini-3.8-flash', {})
+  assert.deepEqual(flash38, { inputPerMTok: 1.5, outputPerMTok: 7.5, source: 'table' })
+
+  const customUnknown = resolvePrice('openai', 'unknown-future-model', { OPENAI_INPUT_USD_PER_MTOK: '1.0', OPENAI_OUTPUT_USD_PER_MTOK: '2.0' })
+  assert.deepEqual(customUnknown, { inputPerMTok: 1.0, outputPerMTok: 2.0, source: 'env' })
+  assert.equal(computeCostMicros(customUnknown!, 1000, 500), 2000)
 
   const validOverride = resolvePrice('openai', 'gpt-4o-mini', { OPENAI_INPUT_USD_PER_MTOK: '1.0', OPENAI_OUTPUT_USD_PER_MTOK: '2.0' })
-  assert.equal(validOverride.source, 'env')
-  assert.equal(computeCostMicros(validOverride, 1000, 500), 2000)
+  assert.equal(validOverride?.source, 'env')
+  assert.equal(computeCostMicros(validOverride!, 1000, 500), 2000)
+
+  // Unlisted/deprecated model fails closed inside createModel with 0 HTTP calls and 0 spend/reserved
+  setConfig(db, { provider: 'gemini', monthlyUSD: 1 })
+  const unknownGemini = createModel(db, {
+    now: () => new Date('2026-12-22T12:00:00.000Z'),
+    env: { GEMINI_API_KEY: 'gm-test', GEMINI_MODEL: 'gemini-2.5-flash' },
+    fetch: async () => {
+      fetchCalls++
+      return jsonResponse({})
+    },
+  })
+  assert.equal(await unknownGemini('classify', { text: 'test' }), null)
+  assert.equal(fetchCalls, 0)
+  assert.deepEqual(usage(db, { month: '2026-12' }), { spent: 0, reserved: 0, limit: 1 })
 
   // Month isolation
+  setConfig(db, { provider: 'openai', monthlyUSD: 1 })
   const decModel = createModel(db, {
     now: () => new Date('2026-12-31T23:59:00.000Z'),
     env: { OPENAI_API_KEY: 'sk-test' },
@@ -453,7 +477,7 @@ test('in-flight reservation blocks concurrent calls that exceed monthly cap', as
   const now = () => new Date('2026-12-22T12:00:00.000Z')
   const prepared = prepareInput('classify', { text: 'Interview scheduled tomorrow.' })!
   const body = buildOpenAIBody(prepared, 'gpt-4o-mini', 128)
-  const price = resolvePrice('openai', 'gpt-4o-mini', {})
+  const price = resolvePrice('openai', 'gpt-4o-mini', {})!
   const singleReserveMicros = estimateReservationMicros(price, Buffer.byteLength(body, 'utf8'), 128)
 
   // Allow exactly 1 reservation at a time (1.5x single reserve)
@@ -509,7 +533,7 @@ test('uncertain failure consumes budget cap and blocks subsequent live calls', a
   const now = () => new Date('2026-12-22T12:00:00.000Z')
   const prepared = prepareInput('classify', { text: 'Interview scheduled tomorrow.' })!
   const body = buildOpenAIBody(prepared, 'gpt-4o-mini', 128)
-  const price = resolvePrice('openai', 'gpt-4o-mini', {})
+  const price = resolvePrice('openai', 'gpt-4o-mini', {})!
   const singleReserveMicros = estimateReservationMicros(price, Buffer.byteLength(body, 'utf8'), 128)
 
   // Allow exactly 1 reservation total
@@ -591,7 +615,7 @@ test('monthly cap is atomic across concurrent OS processes', async () => {
   const nowIso = '2026-12-22T12:00:00.000Z'
   const prepared = prepareInput('classify', { text: 'Interview invitation.' })!
   const body = buildOpenAIBody(prepared, 'gpt-4o-mini', 128)
-  const price = resolvePrice('openai', 'gpt-4o-mini', {})
+  const price = resolvePrice('openai', 'gpt-4o-mini', {})!
   const singleReserveMicros = estimateReservationMicros(price, Buffer.byteLength(body, 'utf8'), 128)
 
   // Cap permits at most 3 concurrent in-flight reservations

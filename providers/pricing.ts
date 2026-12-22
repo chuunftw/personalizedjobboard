@@ -4,7 +4,7 @@ export type TaskName = 'search' | 'rank' | 'draft' | 'classify'
 export type ProviderPrice = {
   inputPerMTok: number
   outputPerMTok: number
-  source: 'default' | 'table' | 'env' | 'fallback'
+  source: 'default' | 'table' | 'env'
 }
 
 export const MICROS_PER_USD = 1_000_000
@@ -12,7 +12,7 @@ export const MICROS_PER_USD = 1_000_000
 export const DEFAULT_MODELS: Record<ProviderName, string> = {
   mock: 'mock-v1',
   openai: 'gpt-4o-mini',
-  gemini: 'gemini-2.5-flash',
+  gemini: 'gemini-3.5-flash-lite',
 }
 
 export const TASK_MAX_OUTPUT_TOKENS: Record<TaskName, number> = {
@@ -22,14 +22,10 @@ export const TASK_MAX_OUTPUT_TOKENS: Record<TaskName, number> = {
   classify: 128,
 }
 
-// Conservative upper-bound fallback used for unrecognized models or invalid price overrides.
-export const CONSERVATIVE_FALLBACK_PRICE: Readonly<{ inputPerMTok: number; outputPerMTok: number }> = {
-  inputPerMTok: 15.0,
-  outputPerMTok: 60.0,
-}
-
 // Standard published USD per 1M tokens (checked 2026-12-22; see providers/README.md).
 // Cached input discounts are intentionally ignored for conservative budgeting.
+// Deprecated/retired Gemini models (e.g. gemini-2.5-flash, gemini-2.5-pro, gemini-2.0-flash)
+// are omitted so they fail closed unless explicit env price overrides are provided.
 export const PRICE_TABLE: Record<Exclude<ProviderName, 'mock'>, Record<string, { inputPerMTok: number; outputPerMTok: number }>> = {
   openai: {
     'gpt-4o-mini': { inputPerMTok: 0.15, outputPerMTok: 0.6 },
@@ -39,10 +35,10 @@ export const PRICE_TABLE: Record<Exclude<ProviderName, 'mock'>, Record<string, {
     'gpt-4o': { inputPerMTok: 2.5, outputPerMTok: 10.0 },
   },
   gemini: {
-    'gemini-2.5-flash': { inputPerMTok: 0.3, outputPerMTok: 2.5 },
+    'gemini-3.5-flash-lite': { inputPerMTok: 0.3, outputPerMTok: 2.5 },
+    // Standard rate effective 2027-01-01 (intro rate $0.75/$3.75 through 2026-12-31).
+    'gemini-3.8-flash': { inputPerMTok: 1.5, outputPerMTok: 7.5 },
     'gemini-2.5-flash-lite': { inputPerMTok: 0.1, outputPerMTok: 0.4 },
-    'gemini-2.5-pro': { inputPerMTok: 2.5, outputPerMTok: 15.0 },
-    'gemini-2.0-flash': { inputPerMTok: 0.1, outputPerMTok: 0.4 },
   },
 }
 
@@ -57,7 +53,7 @@ export function resolvePrice(
   provider: ProviderName,
   model: string,
   env: Record<string, string | undefined>,
-): ProviderPrice {
+): ProviderPrice | null {
   if (provider === 'mock') {
     return { inputPerMTok: 0, outputPerMTok: 0, source: 'default' }
   }
@@ -67,20 +63,29 @@ export function resolvePrice(
   const hasInputOverride = inputRaw !== undefined && inputRaw.trim() !== ''
   const hasOutputOverride = outputRaw !== undefined && outputRaw.trim() !== ''
 
-  const known = PRICE_TABLE[provider][model]
-  const base = known ?? CONSERVATIVE_FALLBACK_PRICE
-
-  if (!hasInputOverride && !hasOutputOverride) {
-    return { ...base, source: known ? 'table' : 'fallback' }
-  }
-
   const parsedIn = hasInputOverride ? parseNonNegativeRate(inputRaw) : null
   const parsedOut = hasOutputOverride ? parseNonNegativeRate(outputRaw) : null
 
+  // Fail closed on any invalid override.
+  if ((hasInputOverride && parsedIn === null) || (hasOutputOverride && parsedOut === null)) {
+    return null
+  }
+
+  const known = PRICE_TABLE[provider][model]
+  if (!known) {
+    // Fail closed for unknown/unlisted models unless both input and output rates are explicitly configured.
+    if (parsedIn === null || parsedOut === null) return null
+    return { inputPerMTok: parsedIn, outputPerMTok: parsedOut, source: 'env' }
+  }
+
+  if (!hasInputOverride && !hasOutputOverride) {
+    return { ...known, source: 'table' }
+  }
+
   return {
-    inputPerMTok: hasInputOverride ? (parsedIn ?? CONSERVATIVE_FALLBACK_PRICE.inputPerMTok) : base.inputPerMTok,
-    outputPerMTok: hasOutputOverride ? (parsedOut ?? CONSERVATIVE_FALLBACK_PRICE.outputPerMTok) : base.outputPerMTok,
-    source: (hasInputOverride && parsedIn === null) || (hasOutputOverride && parsedOut === null) ? 'fallback' : 'env',
+    inputPerMTok: parsedIn ?? known.inputPerMTok,
+    outputPerMTok: parsedOut ?? known.outputPerMTok,
+    source: 'env',
   }
 }
 

@@ -16,17 +16,17 @@ All API keys are read from environment variables only (never stored in SQLite, n
 | Variable | Default | Notes |
 | --- | --- | --- |
 | `OPENAI_API_KEY` | none | Sent via `Authorization: Bearer` header. Missing key falls back to `null`. |
-| `OPENAI_MODEL` | `gpt-4o-mini` | Must match pricing table or override rates below; unknown models use conservative fallback pricing. |
+| `OPENAI_MODEL` | `gpt-4o-mini` | Must match pricing table or supply both input/output override rates below; otherwise fails closed (`null`). |
 | `OPENAI_BASE_URL` | `https://api.openai.com/v1` | Must use `https:` (or `http:` for loopback `127.0.0.1` / `localhost` / `[::1]` only). No query/credentials. |
 | `OPENAI_TIMEOUT_MS` | `15000` | Clamped to `100..120000` ms. Falls back to `PROVIDER_TIMEOUT_MS` then `15000`. |
-| `OPENAI_INPUT_USD_PER_MTOK` | table/fallback | Optional non-negative override per 1M input tokens. Invalid values fall back to conservative upper bound. |
-| `OPENAI_OUTPUT_USD_PER_MTOK` | table/fallback | Optional non-negative override per 1M output tokens. Invalid values fall back to conservative upper bound. |
+| `OPENAI_INPUT_USD_PER_MTOK` | table | Optional non-negative override per 1M input tokens. Invalid values fail closed (`null`). |
+| `OPENAI_OUTPUT_USD_PER_MTOK` | table | Optional non-negative override per 1M output tokens. Invalid values fail closed (`null`). |
 | `GEMINI_API_KEY` | none | Sent via `x-goog-api-key` header (never `?key=` query param). Missing key falls back to `null`. |
-| `GEMINI_MODEL` | `gemini-2.5-flash` | Must match pricing table or override rates below; unknown models use conservative fallback pricing. |
+| `GEMINI_MODEL` | `gemini-3.5-flash-lite` | Must match pricing table or supply both input/output override rates below; otherwise fails closed (`null`). |
 | `GEMINI_BASE_URL` | `https://generativelanguage.googleapis.com/v1beta` | Same URL restrictions as `OPENAI_BASE_URL`. |
 | `GEMINI_TIMEOUT_MS` | `15000` | Clamped to `100..120000` ms. Falls back to `PROVIDER_TIMEOUT_MS` then `15000`. |
-| `GEMINI_INPUT_USD_PER_MTOK` | table/fallback | Optional non-negative override per 1M input tokens. |
-| `GEMINI_OUTPUT_USD_PER_MTOK` | table/fallback | Optional non-negative override per 1M output tokens. |
+| `GEMINI_INPUT_USD_PER_MTOK` | table | Optional non-negative override per 1M input tokens. Invalid values fail closed (`null`). |
+| `GEMINI_OUTPUT_USD_PER_MTOK` | table | Optional non-negative override per 1M output tokens. Invalid values fail closed (`null`). |
 | `PROVIDER_TIMEOUT_MS` | `15000` | Shared default timeout for both providers. |
 
 ## Pricing Table (USD per 1M tokens)
@@ -45,17 +45,19 @@ Standard published rates verified on `2026-12-22`. Cached-input discounts are in
 
 ### Gemini
 
-| Model | Input ($/1M) | Output ($/1M) |
-| --- | ---: | ---: |
-| `gemini-2.5-flash` (default) | 0.30 | 2.50 |
-| `gemini-2.5-flash-lite` | 0.10 | 0.40 |
-| `gemini-2.5-pro` | 2.50 | 15.00 |
-| `gemini-2.0-flash` | 0.10 | 0.40 |
+As of `2026-12-22`, Google deprecations list `gemini-2.5-flash` (deprecated Dec 1, 2026, auto-routed to `gemini-3.5-flash-lite`) and `gemini-2.5-pro` (deprecated Dec 1, 2026, auto-routed to `gemini-3.8-flash`). `gemini-2.0-flash` variants retired earlier in 2026. Deprecated/retired models are omitted from the built-in table so they fail closed unless explicit `GEMINI_*_USD_PER_MTOK` overrides are set.
 
-### Unknown Model / Invalid Override Fallback
+| Model | Input ($/1M) | Output ($/1M) | Notes |
+| --- | ---: | ---: | --- |
+| `gemini-3.5-flash-lite` (default) | 0.30 | 2.50 | Official replacement for `gemini-2.5-flash`. |
+| `gemini-3.8-flash` | 1.50 | 7.50 | Standard rate starting 2027-01-01 (intro $0.75/$3.75 through 2026-12-31). |
+| `gemini-2.5-flash-lite` | 0.10 | 0.40 | Not deprecated; legacy access limited to prior users. |
 
-- Input: `$15.00` / 1M tokens
-- Output: `$60.00` / 1M tokens
+`generationConfig` sends `maxOutputTokens`, `responseMimeType: "application/json"`, and `responseSchema`. Deprecated sampling parameters (`temperature`, `topP`, `topK`) and `thinkingConfig` (whose allowed levels differ across `gemini-3.5-flash-lite` and `gemini-3.8-flash`) are omitted so each model uses its supported default.
+
+### Unknown Model / Invalid Override (Fail Closed)
+
+Unlisted models (unless **both** `*_INPUT_USD_PER_MTOK` and `*_OUTPUT_USD_PER_MTOK` are set to valid non-negative numbers) and invalid override values **fail closed**: `createModel` returns `null` without reserving budget or issuing any HTTP request.
 
 Verify current vendor pricing before raising `settings.monthlyUSD` or switching to a newly released model.
 

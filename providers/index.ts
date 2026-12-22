@@ -120,6 +120,7 @@ export function createModel(db: DB, deps: ProviderDeps = {}): Model {
         : buildGeminiBody(prepared, maxOutputTokens)
 
     const price = resolvePrice(provider, model, env)
+    if (!price) return null
     const payloadBytes = Buffer.byteLength(body, 'utf8')
     const reservedMicros = estimateReservationMicros(price, payloadBytes, maxOutputTokens)
     const limitMicros = usdToLimitMicros(cfg.monthlyUSD)
