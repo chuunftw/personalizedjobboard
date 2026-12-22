@@ -284,6 +284,17 @@ function formatResumeAsText(resume: FormattedResume): string {
   return lines.join('\n')
 }
 
+function formatCandidateEvidenceText(resume: FormattedResume): string {
+  // Exclude resume title and targetLine so the job posting's own title cannot self-match ATS keywords.
+  const lines: string[] = []
+  for (const section of resume.sections) {
+    for (const line of section.lines) {
+      lines.push(line.text)
+    }
+  }
+  return lines.join('\n')
+}
+
 function fileUrl(packetId: string, name: string): string {
   return `/api/files/${encodeURIComponent(packetId)}/${encodeURIComponent(name)}`
 }
@@ -340,23 +351,35 @@ export async function draft(db: DB, job: Job, model: Model): Promise<Packet> {
     warnings.push(`Rejected unsupported resume claim (${rej.section}): ${rej.reason}`)
   }
 
-  // Reconstruct formatted resume strictly from validated accepted claims.
+  // Reconstruct formatted resume strictly from validated non-empty accepted claims.
   const acceptedContactLines = resumeValidation.accepted
-    .filter(c => c.section === 'contact')
-    .map(c => ({ text: c.text, factIds: c.factIds }))
+    .filter(c => c.section === 'contact' && c.text.trim().length > 0)
+    .map(c => ({ text: c.text.trim(), factIds: c.factIds }))
 
   const acceptedSections: FormattedResume['sections'] = []
   for (const sec of resumeSectionOrder) {
+    const seenSectionLines = new Set<string>()
     const lines = resumeValidation.accepted
-      .filter(c => c.section === sec.kind)
+      .filter(c => c.section === sec.kind && c.text.trim().length > 0)
+      .filter(c => {
+        const key = c.text.trim().toLowerCase().replace(/\s+/g, ' ')
+        if (seenSectionLines.has(key)) return false
+        seenSectionLines.add(key)
+        return true
+      })
       .map(c => ({
-        text: c.text,
+        text: c.text.trim(),
         factIds: c.factIds,
         isBullet: sec.kind === 'experience' || sec.kind === 'projects',
       }))
     if (lines.length > 0) {
       acceptedSections.push({ heading: sec.heading, kind: sec.kind, lines })
     }
+  }
+
+  const claimLineCount = acceptedSections.reduce((sum, s) => sum + s.lines.length, 0)
+  if (claimLineCount === 0) {
+    throw new Error('Cannot export packet: no verified, validated candidate claims available.')
   }
 
   const finalResume: FormattedResume = {
@@ -370,13 +393,20 @@ export async function draft(db: DB, job: Job, model: Model): Promise<Packet> {
   const finalResumeText = formatResumeAsText(finalResume)
   const resumeHygieneSummary = cleanAndHumanizeProse(rawResumeBeforeHygiene)
 
-  // 5. Skill: resume-ats-optimizer (evidence review against validated text only)
-  const ats = analyzeAtsEvidence(tailoredResult.keywords, tailoredResult.tailored, finalResumeText)
+  // 5. Skill: resume-ats-optimizer (evidence review against validated candidate claims only)
+  const ats = analyzeAtsEvidence(
+    tailoredResult.keywords,
+    tailoredResult.tailored,
+    formatCandidateEvidenceText(finalResume),
+    false,
+    finalResume.contactLines.length > 0,
+  )
   warnings.push(...ats.warnings)
 
   // 6. Skill: cover-letter-generator (optional or required)
   const rawCover = buildCoverLetter(job, tailoredResult.tailored, ats, currentSettings)
   let finalCoverParagraphs: string[] = []
+  let includeCover = false
   const usedFactIds = new Set<string>(resumeValidation.usedFactIds)
 
   if (rawCover.include) {
@@ -395,8 +425,23 @@ export async function draft(db: DB, job: Job, model: Model): Promise<Packet> {
     for (const rej of coverValidation.rejected) {
       warnings.push(`Rejected unsupported cover-letter claim (${rej.section}): ${rej.reason}`)
     }
-    for (const id of coverValidation.usedFactIds) usedFactIds.add(id)
-    finalCoverParagraphs = coverValidation.accepted.map(c => c.text)
+    const hasBodyClaim = coverValidation.accepted.some(c => c.section === 'cover-letter' && c.text.trim().length > 0)
+    if (hasBodyClaim) {
+      for (const id of coverValidation.usedFactIds) usedFactIds.add(id)
+      const seenCover = new Set<string>()
+      finalCoverParagraphs = coverValidation.accepted
+        .map(c => c.text.trim())
+        .filter(text => {
+          if (!text) return false
+          const key = text.toLowerCase().replace(/\s+/g, ' ')
+          if (seenCover.has(key)) return false
+          seenCover.add(key)
+          return true
+        })
+      includeCover = finalCoverParagraphs.length > 0
+    } else {
+      warnings.push('Omitted cover letter: no validated candidate claim lines remained after post-edit verification.')
+    }
   }
 
   // 7. Answer matching (never invent answers)
@@ -414,29 +459,30 @@ export async function draft(db: DB, job: Job, model: Model): Promise<Packet> {
     `${finalResume.variant === 'cv' ? 'CV' : 'Resume'}_${job.company}_${job.title}_v${version}`,
   )
 
-  const files: Packet['files'] = []
+  const filesToWrite: Array<{ name: string; bytes: Uint8Array }> = []
 
-  // Render & verify selectable PDF (extraction order check)
+  // Render & verify selectable PDF (fail closed if unreadable or out of order)
   const resumePdfName = `${basePrefix}.pdf`
   const resumePdfBytes = await renderResumePdf(finalResume)
   const pdfMarkers = [finalResume.title, ...finalResume.sections.map(s => s.heading)]
   const pdfCheck = await verifyPdfExtractionOrder(resumePdfBytes, pdfMarkers)
   if (!pdfCheck.ok) {
-    warnings.push(
+    throw new Error(
       `PDF extraction order verification failed (missing: ${pdfCheck.missingMarkers.join(', ') || 'none'}, outOfOrder: ${pdfCheck.outOfOrder}).`,
     )
   }
-  writeImmutablePacketFile(packetId, resumePdfName, resumePdfBytes)
-  files.push({ name: resumePdfName, url: fileUrl(packetId, resumePdfName) })
+  filesToWrite.push({ name: resumePdfName, bytes: resumePdfBytes })
 
   // Render ATS-safe DOCX
   const resumeDocxName = `${basePrefix}.docx`
   const resumeDocxBytes = await renderResumeDocx(finalResume)
-  writeImmutablePacketFile(packetId, resumeDocxName, resumeDocxBytes)
-  files.push({ name: resumeDocxName, url: fileUrl(packetId, resumeDocxName) })
+  if (resumeDocxBytes.byteLength === 0) {
+    throw new Error('DOCX rendering failed: generated empty document.')
+  }
+  filesToWrite.push({ name: resumeDocxName, bytes: resumeDocxBytes })
 
-  // Render cover letter PDF & DOCX when included
-  if (rawCover.include && finalCoverParagraphs.length > 0) {
+  // Render cover letter PDF & DOCX when included (fail closed if unreadable or out of order)
+  if (includeCover && finalCoverParagraphs.length > 0) {
     const coverPrefix = sanitizeFileName(`CoverLetter_${job.company}_${job.title}_v${version}`)
     const coverTitle = `Cover Letter - ${job.title} at ${job.company}`
     const contactPlain = finalResume.contactLines.map(c => c.text)
@@ -445,18 +491,28 @@ export async function draft(db: DB, job: Job, model: Model): Promise<Packet> {
     const coverPdfBytes = await renderCoverLetterPdf(coverTitle, contactPlain, finalCoverParagraphs)
     const coverPdfCheck = await verifyPdfExtractionOrder(coverPdfBytes, [
       coverTitle,
-      finalCoverParagraphs[0],
+      ...finalCoverParagraphs,
     ])
     if (!coverPdfCheck.ok) {
-      warnings.push('Cover letter PDF extraction order verification reported an issue.')
+      throw new Error(
+        `Cover letter PDF extraction order verification failed (missing: ${coverPdfCheck.missingMarkers.join(', ') || 'none'}, outOfOrder: ${coverPdfCheck.outOfOrder}).`,
+      )
     }
-    writeImmutablePacketFile(packetId, coverPdfName, coverPdfBytes)
-    files.push({ name: coverPdfName, url: fileUrl(packetId, coverPdfName) })
+    filesToWrite.push({ name: coverPdfName, bytes: coverPdfBytes })
 
     const coverDocxName = `${coverPrefix}.docx`
     const coverDocxBytes = await renderCoverLetterDocx(coverTitle, contactPlain, finalCoverParagraphs)
-    writeImmutablePacketFile(packetId, coverDocxName, coverDocxBytes)
-    files.push({ name: coverDocxName, url: fileUrl(packetId, coverDocxName) })
+    if (coverDocxBytes.byteLength === 0) {
+      throw new Error('Cover letter DOCX rendering failed: generated empty document.')
+    }
+    filesToWrite.push({ name: coverDocxName, bytes: coverDocxBytes })
+  }
+
+  // Only persist immutable packet files after every validation check passes.
+  const files: Packet['files'] = []
+  for (const item of filesToWrite) {
+    writeImmutablePacketFile(packetId, item.name, item.bytes)
+    files.push({ name: item.name, url: fileUrl(packetId, item.name) })
   }
 
   // Build readable packet review text
@@ -476,9 +532,9 @@ export async function draft(db: DB, job: Job, model: Model): Promise<Packet> {
     `Stylometry before: ${resumeHygieneSummary.stylometryBefore.score ?? 'insufficient_length'} (${resumeHygieneSummary.stylometryBefore.densityTier})`,
     `Stylometry after: ${resumeHygieneSummary.stylometryAfter.score ?? 'insufficient_length'} (${resumeHygieneSummary.stylometryAfter.densityTier})`,
     `Post-edit claim validation: ${resumeValidation.accepted.length} accepted, ${resumeValidation.rejected.length} rejected`,
-    `PDF extraction order verified: ${pdfCheck.ok ? 'PASS' : 'WARN'}`,
+    `PDF extraction order verified: PASS`,
   ]
-  if (rawCover.include && finalCoverParagraphs.length > 0) {
+  if (includeCover && finalCoverParagraphs.length > 0) {
     textParts.push('', 'COVER LETTER', ...finalCoverParagraphs)
   }
 

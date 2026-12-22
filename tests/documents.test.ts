@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { after, test } from 'node:test'
 import { Document, Packer, Paragraph, TextRun } from 'docx'
 import { PDFDocument, StandardFonts } from 'pdf-lib'
+import { exampleProfile, sample } from '../core/demo'
 import { list, openStore, put, type DB } from '../core/store'
 import { defaults, type Job, type Model, type Packet, type Settings } from '../core/types'
 import {
@@ -321,8 +322,14 @@ test('draft generates tailored materials for two jobs, honors optional/required 
     assert.ok(pktB.files.some(f => f.name.startsWith('CoverLetter_') && f.name.endsWith('.pdf')))
     assert.ok(pktB.files.some(f => f.name.startsWith('CoverLetter_') && f.name.endsWith('.docx')))
     assert.ok(pktB.warnings.some(w => /requires one/i.test(w)))
-    // Frontend tailoring prioritizes React/TypeScript fact ahead of Python/SQL fact.
-    assert.ok(pktB.text.indexOf('design system') < pktB.text.indexOf('analytics pipeline'))
+    // Frontend tailoring prioritizes React/TypeScript in summary, skills, and cover letter ahead of Python/SQL.
+    assert.match(pktB.text, /PROFESSIONAL SUMMARY\nVerified experience includes TypeScript, React\./)
+    assert.match(pktB.text, /TECHNICAL SKILLS\nTypeScript, React,/)
+    const coverB = pktB.text.split('COVER LETTER\n')[1] ?? ''
+    assert.ok(coverB.indexOf('design system') < coverB.indexOf('analytics pipeline'))
+    assert.match(coverB, /Sincerely,\nAlex Sample/)
+    // Job title keyword "Kubernetes" must NOT self-match as candidate evidence.
+    assert.match(pktB.text, /Missing.*Kubernetes/i)
     // Natural cover letter avoids banned cliché opener.
     assert.doesNotMatch(pktB.text, /I am writing to apply/i)
     assert.doesNotMatch(pktB.text, /Please find my resume attached/i)
@@ -533,6 +540,87 @@ test('PDF preserves accented Latin and non-Latin scripts via fontkit and fails e
     await assert.rejects(
       () => draft(db, job, async () => null),
       /unsupported Unicode glyph.*U\+10348/i,
+    )
+  } finally {
+    db.close()
+  }
+})
+
+test('demo exampleProfile + sample with cover=true cv=true passes PDF order, casings, contact, cover hygiene, and fail-closed checks', async () => {
+  const { db } = setupTempEnv()
+  try {
+    saveProfile(db, exampleProfile)
+    put(db, 'config', 'settings', { ...defaults, cover: true, cv: true } satisfies Settings)
+
+    const pkt = await draft(db, sample, async () => null)
+
+    // PDF extraction order must pass with zero WARN / outOfOrder errors.
+    assert.ok(!pkt.warnings.some(w => /PDF extraction order/i.test(w)), `Unexpected PDF order warning: ${pkt.warnings.join('; ')}`)
+    assert.match(pkt.text, /PDF extraction order verified: PASS/)
+
+    // Canonical TypeScript casing in summary, skills, and ATS review (never "Typescript").
+    assert.match(pkt.text, /TECHNICAL SKILLS\nTypeScript\n/)
+    assert.match(pkt.text, /Verified experience includes TypeScript\./)
+    assert.ok(!/\bTypescript\b/.test(pkt.text), 'Expected canonical "TypeScript" casing, found "Typescript"')
+
+    // No duplicate bullet line between PROFESSIONAL SUMMARY and PROJECTS.
+    const bulletMatches = pkt.text.match(/Built a TypeScript library for student projects\./g) ?? []
+    assert.equal(bulletMatches.length, 1, `Expected CV bullet to appear once, got ${bulletMatches.length}`)
+
+    // Missing contact info must NEVER report PASS.
+    assert.ok(!/PASS: Contact information/i.test(pkt.text), 'Absent contact info must not pass ATS contact check')
+    assert.match(pkt.text, /WARN: No verified contact information/i)
+    assert.ok(pkt.warnings.some(w => /Missing verified contact information/i.test(w)))
+
+    // Cover letter: complete sentence (no bare fragment), no dangling "Sincerely,", no "team" awkwardness, no meta prose, no duplicate lines.
+    const coverSection = pkt.text.split('COVER LETTER\n')[1] ?? ''
+    assert.ok(coverSection.length > 0, 'Expected COVER LETTER section')
+    assert.match(coverSection, /I built a TypeScript library for student projects\./)
+    assert.ok(!/Sincerely,/i.test(coverSection), 'Cover letter without verified candidate name must not emit dangling "Sincerely,"')
+    assert.ok(!/intern team/i.test(coverSection), 'Expected "role" rather than "intern team"')
+    assert.ok(!/Across my verified notes/i.test(coverSection), 'Expected no meta-commentary prose')
+    assert.ok(!pkt.warnings.some(w => /Rejected unsupported cover-letter claim/i.test(w)), `Unexpected cover rejection: ${pkt.warnings.join('; ')}`)
+
+    // Inspect actual extracted CV PDF and Cover Letter PDF text order.
+    const cvPdf = pkt.files.find(f => f.name.startsWith('CV_') && f.name.endsWith('.pdf'))!
+    const cvBytes = new Uint8Array(await download(db, pkt.id, cvPdf.name).arrayBuffer())
+    const cvCheck = await verifyPdfExtractionOrder(cvBytes, [
+      'CURRICULUM VITAE',
+      'PROFESSIONAL SUMMARY',
+      'TECHNICAL SKILLS',
+      'PROJECTS',
+    ])
+    assert.equal(cvCheck.ok, true, `Expected CV PDF order ok, got ${JSON.stringify(cvCheck)}`)
+
+    // Real out-of-order check still catches swapped headings!
+    const outOfOrderCheck = await verifyPdfExtractionOrder(cvBytes, [
+      'CURRICULUM VITAE',
+      'PROJECTS',
+      'TECHNICAL SKILLS',
+    ])
+    assert.equal(outOfOrderCheck.ok, false)
+    assert.equal(outOfOrderCheck.outOfOrder, true)
+
+    // Unreadable/blank PDF fails order verification closed.
+    const blankBytes = await makeBlankPdf()
+    const blankCheck = await verifyPdfExtractionOrder(blankBytes, ['CURRICULUM VITAE'])
+    assert.equal(blankCheck.ok, false)
+    assert.equal(blankCheck.outOfOrder, true)
+
+    // Empty/unverified profile must fail closed and never export empty claims.
+    saveProfile(db, { files: [], answers: {}, facts: [] })
+    await assert.rejects(
+      () => draft(db, sample, async () => null),
+      /no verified, validated candidate claims/i,
+    )
+    saveProfile(db, {
+      files: [],
+      answers: {},
+      facts: [{ id: 'u1', text: 'Unverified note only.', source: 'notes.txt', verified: false }],
+    })
+    await assert.rejects(
+      () => draft(db, sample, async () => null),
+      /no verified, validated candidate claims/i,
     )
   } finally {
     db.close()
