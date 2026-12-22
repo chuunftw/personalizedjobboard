@@ -64,23 +64,27 @@ test('Gmail OAuth enforces readonly scope, PKCE, single-use state, expected emai
   const stateParam=parsed.searchParams.get('state')!
   assert.ok(stateParam.length>=20)
 
-  // Fail closed when granted scope includes send.
-  const badScopeFetch:typeof fetch=async(input)=>{
-   const u=String(input)
-   if(u.includes('oauth2.googleapis.com/token')){
-    return jsonResponse({access_token:'tok-bad-scope',scope:`${GMAIL_READONLY_SCOPE} https://www.googleapis.com/auth/gmail.send`,expires_in:3600})
+  // Fail closed when granted scope includes ANY extra scope (send, openid, email, profile, drive).
+  for(const extraScope of ['https://www.googleapis.com/auth/gmail.send','openid','email','https://www.googleapis.com/auth/drive']){
+   const {url:badUrl}=createAuthUrl(db,{env,now:()=>new Date('2026-12-20T10:00:30.000Z')})
+   const badState=new URL(badUrl).searchParams.get('state')!
+   const badScopeFetch:typeof fetch=async(input)=>{
+    const u=String(input)
+    if(u.includes('oauth2.googleapis.com/token')){
+     return jsonResponse({access_token:'tok-bad-scope',scope:`${GMAIL_READONLY_SCOPE} ${extraScope}`,expires_in:3600})
+    }
+    return jsonResponse({emailAddress:'candidate@example.org'})
    }
-   return jsonResponse({emailAddress:'candidate@example.org'})
+   await assert.rejects(
+    handleCallback(db,{code:'c1',state:badState},{env,fetchImpl:badScopeFetch,now:()=>new Date('2026-12-20T10:01:00.000Z')}),
+    /gmail\.readonly/,
+   )
+   // State was consumed (single-use) even after failure.
+   await assert.rejects(
+    handleCallback(db,{code:'c1',state:badState},{env,fetchImpl:badScopeFetch,now:()=>new Date('2026-12-20T10:01:00.000Z')}),
+    /Invalid OAuth state/,
+   )
   }
-  await assert.rejects(
-   handleCallback(db,{code:'c1',state:stateParam},{env,fetchImpl:badScopeFetch,now:()=>new Date('2026-12-20T10:01:00.000Z')}),
-   /gmail\.readonly/,
-  )
-  // State was consumed (single-use) even after failure.
-  await assert.rejects(
-   handleCallback(db,{code:'c1',state:stateParam},{env,fetchImpl:badScopeFetch,now:()=>new Date('2026-12-20T10:01:00.000Z')}),
-   /Invalid OAuth state/,
-  )
 
   // Fail closed on expected email mismatch.
   const {url:url2}=createAuthUrl(db,{env,now:()=>new Date('2026-12-20T10:02:00.000Z')})
@@ -385,7 +389,8 @@ test('thread vs requisition disagreement is flagged ambiguous and older outcome 
 
   const st=state(db)
   assert.ok(st.attention.some(a=>a.action==='review_match'))
-  assert.equal(st.attention.some(a=>a.action==='resolve_conflict'),false)
+  // Older conflicting outcome MUST NOT overwrite 'rejected' AND must route to review_conflict.
+  assert.ok(st.attention.some(a=>a.action==='resolve_conflict'&&a.applicationId===appB.id))
   assert.equal(st.applications.find(a=>a.id===appA.id)?.status,'applied')
   assert.equal(st.applications.find(a=>a.id===appB.id)?.outcome,'rejected')
  }finally{db.close()}
@@ -580,5 +585,151 @@ test('job alert subjects forward as leads while app updates keep precedence and 
    const dump=JSON.stringify(db.prepare(`SELECT * FROM ${tbl}`).all())
    assert.ok(!dump.includes('example.org/jobs/999'),`Raw HTML link leaked in ${tbl}`)
   }
+ }finally{db.close()}
+})
+
+test('disconnect during token refresh prevents token resurrection, and multipart footer links do not discard HTML job links',async()=>{
+ const db=openStore(':memory:')
+ const env=makeEnv()
+ try{
+  put(db,'config','settings',{...defaults,label:'Careers',lookbackDays:7})
+  const {url}=createAuthUrl(db,{env,now:()=>new Date('2026-12-20T10:00:00.000Z')})
+  const stParam=new URL(url).searchParams.get('state')!
+
+  const setupFetch:typeof fetch=async(input)=>{
+   const u=String(input)
+   if(u.includes('oauth2.googleapis.com/token')){
+    return jsonResponse({access_token:'exp-tok',refresh_token:'ref-tok',scope:GMAIL_READONLY_SCOPE,expires_in:1})
+   }
+   return jsonResponse({emailAddress:'candidate@example.org'})
+  }
+  await handleCallback(db,{code:'ok',state:stParam},{env,fetchImpl:setupFetch,now:()=>new Date('2026-12-20T10:00:00.000Z')})
+
+  // Disconnect runs while refresh token HTTP call is in flight -> MUST NOT resurrect token!
+  const disconnectRaceFetch:typeof fetch=async(input)=>{
+   const u=String(input)
+   if(u.includes('oauth2.googleapis.com/token')){
+    disconnect(db,env)
+    return jsonResponse({access_token:'resurrected-tok',scope:GMAIL_READONLY_SCOPE,expires_in:3600})
+   }
+   throw new Error(`Unexpected URL: ${u}`)
+  }
+  const client=createOAuthGmailClient(db,{env,fetchImpl:disconnectRaceFetch,now:()=>new Date('2026-12-20T10:05:00.000Z')})!
+  await assert.rejects(
+   client.fetchAlerts({label:'Careers',lookbackDays:7}),
+   /disconnected|changed/i,
+  )
+  assert.equal(state(db,{env}).gmail.connected,false)
+  assert.equal(getRawEncryptedTokenForTest(db),undefined)
+
+  // Reconnect and verify pagination + multipart footer URL preservation + request timeout.
+  const {url:url2}=createAuthUrl(db,{env,now:()=>new Date('2026-12-20T10:10:00.000Z')})
+  const st2=new URL(url2).searchParams.get('state')!
+  const pageFetch:typeof fetch=async(input)=>{
+   const u=String(input)
+   if(u.includes('oauth2.googleapis.com/token')){
+    return jsonResponse({access_token:'fresh-tok',scope:GMAIL_READONLY_SCOPE,expires_in:3600})
+   }
+   if(u.endsWith('/profile')){
+    return jsonResponse({emailAddress:'candidate@example.org'})
+   }
+   if(u.includes('/messages?')){
+    const pt=new URL(u).searchParams.get('pageToken')
+    if(!pt) return jsonResponse({messages:[{id:'p1',threadId:'tp1'}],nextPageToken:'page2'})
+    return jsonResponse({messages:[{id:'p2',threadId:'tp2'}]})
+   }
+   if(u.includes('/messages/p1')){
+    const plainB64=Buffer.from('Unsubscribe: https://example.org/unsubscribe','utf8').toString('base64url')
+    const htmlB64=Buffer.from('<a href="https://example.org/jobs/actual-posting-42">Software Intern</a>','utf8').toString('base64url')
+    return jsonResponse({
+     id:'p1',threadId:'tp1',internalDate:String(new Date('2026-12-20T10:11:00.000Z').getTime()),
+     payload:{
+      mimeType:'multipart/alternative',
+      headers:[{name:'Subject',value:'Your LinkedIn job alert for software intern'},{name:'From',value:'jobalerts-noreply@linkedin.com'}],
+      parts:[{mimeType:'text/plain',body:{data:plainB64}},{mimeType:'text/html',body:{data:htmlB64}}],
+     },
+    })
+   }
+   if(u.includes('/messages/p2')){
+    return jsonResponse({
+     id:'p2',threadId:'tp2',internalDate:String(new Date('2026-12-20T10:12:00.000Z').getTime()),
+     payload:{
+      mimeType:'text/plain',
+      headers:[{name:'Subject',value:'Indeed Job Alert: Internships'},{name:'From',value:'alert@indeed.com'}],
+      body:{data:Buffer.from('https://example.org/jobs/page2-99','utf8').toString('base64url')},
+     },
+    })
+   }
+   throw new Error(`Unexpected URL: ${u}`)
+  }
+  await handleCallback(db,{code:'ok2',state:st2},{env,fetchImpl:pageFetch,now:()=>new Date('2026-12-20T10:10:00.000Z')})
+
+  // syncLeads with onLeads failure must NOT ack leads or advance lastSync; retry delivers both pages!
+  let imported:Alert[]=[]
+  await assert.rejects(
+   syncLeads(db,{
+    env,
+    fetchImpl:pageFetch,
+    now:()=>new Date('2026-12-20T10:15:00.000Z'),
+    onLeads:async()=>{throw new Error('importer crashed')},
+   }),
+   /importer crashed/,
+  )
+  assert.equal(state(db,{env}).gmail.lastSync,undefined)
+
+  const okLeads=await syncLeads(db,{
+   env,
+   fetchImpl:pageFetch,
+   now:()=>new Date('2026-12-20T10:16:00.000Z'),
+   onLeads:async(leads)=>{imported=leads},
+  })
+  assert.equal(okLeads.length,2)
+  assert.equal(imported.length,2)
+  assert.match(imported[0].body,/https:\/\/example\.org\/jobs\/actual-posting-42/)
+  assert.match(imported[1].body,/https:\/\/example\.org\/jobs\/page2-99/)
+  assert.equal(state(db,{env}).gmail.lastSync,'2026-12-20T10:16:00.000Z')
+
+  // Request timeout aborts cleanly.
+  const hangClient=createOAuthGmailClient(db,{
+   env,
+   now:()=>new Date('2026-12-20T10:20:00.000Z'),
+   timeoutMs:25,
+   fetchImpl:(_url,init)=>new Promise((_res,rej)=>{
+    init?.signal?.addEventListener('abort',()=>rej(new Error('aborted')))
+   }),
+  })!
+  await assert.rejects(hangClient.fetchAlerts({label:'Careers',lookbackDays:7}),/timed out/)
+ }finally{db.close()}
+})
+
+test('company matching rejects short substrings and partial company-only alerts',async()=>{
+ const db=openStore(':memory:')
+ try{
+  manual(db,makeJob('j-openai','OpenAI','Research Intern'),'applied','2026-12-10T10:00:00.000Z')
+  manual(db,makeJob('j-willow','Willow Labs','Platform Intern'),'applied','2026-12-10T10:00:00.000Z')
+
+  await sync(db,{
+   alerts:[
+    {
+     id:'short-sub-1',
+     from:'jobs-noreply@linkedin.com',
+     subject:'Interview: Research Intern at AI',
+     body:'Interview update.',
+     date:'2026-12-12T10:00:00.000Z',
+    },
+    {
+     id:'partial-co-only-1',
+     from:'jobs-noreply@linkedin.com',
+     subject:'Update on your application from Willow',
+     body:'Application was viewed.',
+     date:'2026-12-12T11:00:00.000Z',
+    },
+   ],
+   now:'2026-12-20T12:00:00.000Z',
+  })
+
+  assert.equal(state(db).applications.find(a=>a.id==='j-openai')?.status,'applied')
+  assert.equal(state(db).applications.find(a=>a.id==='j-willow')?.status,'applied')
+  assert.equal(state(db).attention.filter(a=>a.action==='review_unmatched').length,2)
  }finally{db.close()}
 })

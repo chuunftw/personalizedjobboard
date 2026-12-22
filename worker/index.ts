@@ -15,6 +15,7 @@ import {
  type GmailStatus,
 } from './gmail'
 import {
+ ackLeadHashes,
  applyStatusOrOutcome,
  createAttention,
  deleteAttention,
@@ -166,12 +167,20 @@ function sanitizeErrorMessage(err:unknown):string{
  return raw.replace(/\s+/g,' ').trim().slice(0,200)||'Unknown worker error'
 }
 
+function maxAttemptNo(db:DB,jobId:string):number{
+ const row=db.prepare('SELECT COALESCE(MAX(attempt_no),0) AS mx FROM worker_attempts WHERE job_id=?').get(jobId)
+ return row?Number(row.mx):0
+}
+
 export function enqueue(db:DB,job:Job,packet:Packet,opts?:{now?:string}):Application{
  ensureWorkerSchema(db)
  const nowIso=isoNow(opts)
  return withImmediateTx(db,()=>{
   const existing=get<Application|null>(db,'applications',job.id,null)
   if(existing){
+   if(existing.outcome&&OUTCOME_SET.has(existing.outcome)){
+    return existing
+   }
    if(LOCKED_APP_STATUSES.has(existing.status)){
     return existing
    }
@@ -179,6 +188,13 @@ export function enqueue(db:DB,job:Job,packet:Packet,opts?:{now?:string}):Applica
     `SELECT status FROM worker_attempts WHERE job_id=? AND status IN ('claimed','succeeded','uncertain') LIMIT 1`,
    ).get(job.id)
    if(activeAttempt) return existing
+   const latest=db.prepare(
+    `SELECT status,attempt_no FROM worker_attempts WHERE job_id=? ORDER BY attempt_no DESC LIMIT 1`,
+   ).get(job.id) as {status:string;attempt_no:number}|undefined
+   if(latest&&(latest.status==='failed_permanent'||latest.status==='unsupported')){
+    // Explicit requeue advances retry watermark so claimNextAttempt never sticks in 'queued'.
+    setMeta(db,`requeue_after:${job.id}`,String(latest.attempt_no))
+   }
    const updated:Application={
     ...existing,
     job,
@@ -258,6 +274,8 @@ export function correct(db:DB,id:string,status:string,opts?:{now?:string}):Appli
     SET status='failed_transient', next_retry_at=?, updated_at=?
     WHERE job_id=? AND status='uncertain'
    `).run(nowIso,nowIso,app.job.id)
+   const mx=maxAttemptNo(db,app.job.id)
+   if(mx>0) setMeta(db,`requeue_after:${app.job.id}`,String(mx))
   }else if(normalized==='failed'){
    db.prepare(`
     UPDATE worker_attempts
@@ -313,6 +331,8 @@ export function resolve(
       SET status='failed_transient', next_retry_at=?, updated_at=?
       WHERE job_id=? AND status='uncertain'
      `).run(nowIso,nowIso,app.job.id)
+     const mx=maxAttemptNo(db,app.job.id)
+     if(mx>0) setMeta(db,`requeue_after:${app.job.id}`,String(mx))
      app.status='queued'
      app.updated=nowIso
      app.events=[...app.events,{at:nowIso,text:'Uncertain submission cleared for safe retry'}]
@@ -382,16 +402,28 @@ export function resolve(
  })
 }
 
+type SyncOptions={
+ client?:GmailClient
+ alerts?:Alert[]
+ now?:string|(()=>Date)
+ env?:NodeJS.ProcessEnv
+ fetchImpl?:typeof fetch
+ onLeads?:(leads:Alert[])=>Promise<void>|void
+ respectPause?:boolean
+}
+
 type SyncInternalResult={
  alerts:Alert[]
  leads:Alert[]
  ok:boolean
+ paused?:boolean
  error?:string
 }
 
 async function syncInternal(
  db:DB,
- opts?:{client?:GmailClient;alerts?:Alert[];now?:string|(()=>Date);env?:NodeJS.ProcessEnv;fetchImpl?:typeof fetch},
+ opts:SyncOptions|undefined,
+ mode:'sync'|'leads',
 ):Promise<SyncInternalResult>{
  ensureWorkerSchema(db)
  const s=settings(db)
@@ -426,7 +458,31 @@ async function syncInternal(
    })
   }
 
-  const processed=processAlerts(db,incoming,nowIso)
+  // Defer job-lead dedup hashes when a callback imports them or when sync() has no lead consumer.
+  const deferLeads=mode==='sync'||Boolean(opts?.onLeads)
+  if(opts?.respectPause&&settings(db).paused){
+   return {alerts:[],leads:[],ok:false,paused:true}
+  }
+
+  const processed=processAlerts(db,incoming,nowIso,{deferLeads})
+
+  if(mode==='leads'&&opts?.onLeads){
+   if(processed.leadEntries.length>0){
+    if(opts.respectPause&&settings(db).paused){
+     return {alerts:processed.processedAlerts,leads:[],ok:false,paused:true}
+    }
+    await opts.onLeads(processed.leadAlerts)
+    ackLeadHashes(db,processed.leadEntries,nowIso)
+   }
+   recordGmailSyncResult(db,{lastSync:nowIso,nextSync,lastError:undefined})
+   return {alerts:processed.processedAlerts,leads:processed.leadAlerts,ok:true}
+  }
+
+  if(mode==='sync'&&processed.leadEntries.length>0){
+   // Do not advance cursor or ack hashes when sync() cannot deliver job-alert leads.
+   return {alerts:processed.processedAlerts,leads:[],ok:true}
+  }
+
   recordGmailSyncResult(db,{lastSync:nowIso,nextSync,lastError:undefined})
   return {alerts:processed.processedAlerts,leads:processed.leadAlerts,ok:true}
  }catch(error){
@@ -438,18 +494,19 @@ async function syncInternal(
 
 export async function sync(
  db:DB,
- opts?:{client?:GmailClient;alerts?:Alert[];now?:string|(()=>Date);env?:NodeJS.ProcessEnv;fetchImpl?:typeof fetch},
+ opts?:SyncOptions,
 ):Promise<Alert[]>{
- const res=await syncInternal(db,opts)
+ const res=await syncInternal(db,opts,'sync')
  return res.alerts
 }
 
 export async function syncLeads(
  db:DB,
- opts?:{client?:GmailClient;alerts?:Alert[];now?:string|(()=>Date);env?:NodeJS.ProcessEnv;fetchImpl?:typeof fetch},
+ opts?:SyncOptions,
 ):Promise<Alert[]>{
- const res=await syncInternal(db,opts)
+ const res=await syncInternal(db,opts,'leads')
  if(!res.ok){
+  if(res.paused) return []
   throw new Error(res.error||'Gmail sync failed')
  }
  return res.leads
@@ -512,8 +569,9 @@ function recoverStaleLeases(db:DB,nowIso:string):number{
    const app=get<Application|null>(db,'applications',row.job_id,null)
    if(row.send_started_at){
     // Crashed after send started: outcome unknown -> NEVER blind retry!
-    db.prepare(`UPDATE worker_attempts SET status='uncertain', error='Worker lease expired after send started', updated_at=? WHERE id=?`)
-     .run(nowIso,row.id)
+    const upd=db.prepare(`UPDATE worker_attempts SET status='uncertain', error='Worker lease expired after send started', updated_at=? WHERE id=? AND status='claimed' AND lease_expires_at < ?`)
+     .run(nowIso,row.id,nowIso)
+    if(Number(upd.changes)!==1) continue
     if(app){
      app.status='uncertain'
      app.updated=nowIso
@@ -533,8 +591,9 @@ function recoverStaleLeases(db:DB,nowIso:string):number{
     }
    }else{
     // Crashed before send started -> safe to release immediately
-    db.prepare(`UPDATE worker_attempts SET status='failed_transient', next_retry_at=?, error='Worker lease expired before send', updated_at=? WHERE id=?`)
-     .run(nowIso,nowIso,row.id)
+    const upd=db.prepare(`UPDATE worker_attempts SET status='failed_transient', next_retry_at=?, error='Worker lease expired before send', updated_at=? WHERE id=? AND status='claimed' AND lease_expires_at < ? AND send_started_at IS NULL`)
+     .run(nowIso,nowIso,row.id,nowIso)
+    if(Number(upd.changes)!==1) continue
     if(app&&app.status==='submitting'){
      app.status='queued'
      app.updated=nowIso
@@ -607,6 +666,7 @@ function claimNextAttempt(
  now:Date,
  leaseMs:number,
  maxAttempts:number,
+ connector:Connector,
 ):{attempt:AttemptRow;app:Application}|{skippedQuota:true}|null{
  const nowIso=now.toISOString()
  const leaseExpIso=new Date(now.getTime()+leaseMs).toISOString()
@@ -615,13 +675,14 @@ function claimNextAttempt(
   if(s.paused) return null
 
   const apps=list<Application>(db,'applications')
-   .filter(a=>RETRYABLE_APP_STATUSES.has(a.status)&&a.packet)
+   .filter(a=>RETRYABLE_APP_STATUSES.has(a.status)&&a.packet&&!(a.outcome&&OUTCOME_SET.has(a.outcome)))
    .sort((a,b)=>a.updated.localeCompare(b.updated))
 
   if(apps.length===0) return null
 
   const dailyUsed=countDailyUsed(db,now)
   const cap=Math.max(0,Math.floor(s.dailyCap??0))
+  let sawQuotaBlocked=false
 
   for(const app of apps){
    const active=db.prepare(`
@@ -638,16 +699,19 @@ function claimNextAttempt(
     LIMIT 1
    `).get(app.job.id) as unknown as AttemptRow|undefined
 
-   if(latest){
+   const requeueAfter=Number(getMeta(db,`requeue_after:${app.job.id}`)||'0')
+   if(latest&&latest.attempt_no>requeueAfter){
     if(latest.status==='failed_permanent'||latest.status==='unsupported') continue
     if(latest.status==='failed_transient'){
-     if(latest.attempt_no>=maxAttempts) continue
+     if(latest.attempt_no-requeueAfter>=maxAttempts) continue
      if(latest.next_retry_at&&latest.next_retry_at>nowIso) continue
     }
    }
 
-   if(dailyUsed>=cap){
-    return {skippedQuota:true}
+   // Unsupported jobs only produce a manual handoff packet (no send), so don't block them on dailyCap=0/quota full.
+   if(connector.supports(app.job)&&dailyUsed>=cap){
+    sawQuotaBlocked=true
+    continue
    }
 
    const nextAttemptNo=latest?latest.attempt_no+1:1
@@ -676,13 +740,15 @@ function claimNextAttempt(
    const attempt=db.prepare('SELECT * FROM worker_attempts WHERE id=?').get(attemptId) as unknown as AttemptRow
    return {attempt,app:updatedApp}
   }
-  return null
+  return sawQuotaBlocked?{skippedQuota:true}:null
  })
 }
 
-function releaseClaimWithoutSend(db:DB,attemptId:string,appId:string,newStatus:string,note:string,nowIso:string):void{
- withImmediateTx(db,()=>{
-  db.prepare(`DELETE FROM worker_attempts WHERE id=? AND send_started_at IS NULL`).run(attemptId)
+function releaseClaimWithoutSend(db:DB,attemptId:string,ownerId:string,appId:string,newStatus:string,note:string,nowIso:string):boolean{
+ return withImmediateTx(db,()=>{
+  const del=db.prepare(`DELETE FROM worker_attempts WHERE id=? AND status='claimed' AND lease_owner=? AND send_started_at IS NULL`)
+   .run(attemptId,ownerId)
+  if(Number(del.changes)!==1) return false
   const app=get<Application|null>(db,'applications',appId,null)
   if(app&&app.status==='submitting'){
    app.status=newStatus
@@ -690,6 +756,7 @@ function releaseClaimWithoutSend(db:DB,attemptId:string,appId:string,newStatus:s
    app.events=[...app.events,{at:nowIso,text:note}]
    put(db,'applications',app.id,app)
   }
+  return true
  })
 }
 
@@ -699,14 +766,15 @@ function markSendStartedAtomic(db:DB,attemptId:string,ownerId:string,now:Date,le
  return withImmediateTx(db,()=>{
   const s=settings(db)
   if(s.paused) return false
-  const row=db.prepare(`SELECT * FROM worker_attempts WHERE id=? AND status='claimed' AND lease_owner=?`).get(attemptId,ownerId) as unknown as AttemptRow|undefined
-  if(!row) return false
   const dailyUsed=countDailyUsed(db,now)
   const cap=Math.max(0,Math.floor(s.dailyCap??0))
   if(dailyUsed>=cap) return false
-  db.prepare(`UPDATE worker_attempts SET send_started_at=?, lease_expires_at=?, updated_at=? WHERE id=?`)
-   .run(nowIso,leaseExpIso,nowIso,attemptId)
-  return true
+  const upd=db.prepare(`
+   UPDATE worker_attempts
+   SET send_started_at=?, lease_expires_at=?, updated_at=?
+   WHERE id=? AND status='claimed' AND lease_owner=? AND send_started_at IS NULL AND lease_expires_at >= ?
+  `).run(nowIso,leaseExpIso,nowIso,attemptId,ownerId,nowIso)
+  return Number(upd.changes)===1
  })
 }
 
@@ -736,17 +804,20 @@ async function submitWithTimeout(
 function finalizeAttempt(
  db:DB,
  attempt:AttemptRow,
+ ownerId:string,
  appId:string,
  result:SubmitResult,
  nowIso:string,
  maxAttempts:number,
-):'succeeded'|'handoff'|'uncertain'|'retried'|'failed'{
+):'succeeded'|'handoff'|'uncertain'|'retried'|'failed'|'fenced'{
  return withImmediateTx(db,()=>{
-  const app=get<Application|null>(db,'applications',appId,null)
-
+  // Fence by status='claimed' AND lease_owner so a stale worker can never overwrite
+  // a recovered uncertain attempt, a reconciled attempt, or a newer attempt.
   if(result.ok){
-   db.prepare(`UPDATE worker_attempts SET status='succeeded', receipt=?, error=NULL, updated_at=? WHERE id=?`)
-    .run(result.receipt,nowIso,attempt.id)
+   const upd=db.prepare(`UPDATE worker_attempts SET status='succeeded', receipt=?, error=NULL, updated_at=? WHERE id=? AND status='claimed' AND lease_owner=?`)
+    .run(result.receipt,nowIso,attempt.id,ownerId)
+   if(Number(upd.changes)!==1) return 'fenced'
+   const app=get<Application|null>(db,'applications',appId,null)
    if(app){
     app.status='applied'
     app.receipt=result.receipt
@@ -758,8 +829,10 @@ function finalizeAttempt(
   }
 
   if(result.kind==='unsupported'){
-   db.prepare(`UPDATE worker_attempts SET status='unsupported', error=?, updated_at=? WHERE id=?`)
-    .run(result.reason,nowIso,attempt.id)
+   const upd=db.prepare(`UPDATE worker_attempts SET status='unsupported', error=?, updated_at=? WHERE id=? AND status='claimed' AND lease_owner=?`)
+    .run(result.reason,nowIso,attempt.id,ownerId)
+   if(Number(upd.changes)!==1) return 'fenced'
+   const app=get<Application|null>(db,'applications',appId,null)
    if(app){
     app.status='needs_handoff'
     app.updated=nowIso
@@ -781,8 +854,10 @@ function finalizeAttempt(
   }
 
   if(result.kind==='uncertain'){
-   db.prepare(`UPDATE worker_attempts SET status='uncertain', error=?, updated_at=? WHERE id=?`)
-    .run(result.reason,nowIso,attempt.id)
+   const upd=db.prepare(`UPDATE worker_attempts SET status='uncertain', error=?, updated_at=? WHERE id=? AND status='claimed' AND lease_owner=?`)
+    .run(result.reason,nowIso,attempt.id,ownerId)
+   if(Number(upd.changes)!==1) return 'fenced'
+   const app=get<Application|null>(db,'applications',appId,null)
    if(app){
     app.status='uncertain'
     app.updated=nowIso
@@ -803,23 +878,29 @@ function finalizeAttempt(
    return 'uncertain'
   }
 
-  if(result.kind==='transient'&&attempt.attempt_no<maxAttempts){
-   const delayMs=Math.min(BASE_BACKOFF_MS*Math.pow(2,attempt.attempt_no-1),MAX_BACKOFF_MS)
+  const requeueAfter=Number(getMeta(db,`requeue_after:${attempt.job_id}`)||'0')
+  const failuresSince=attempt.attempt_no-requeueAfter
+  if(result.kind==='transient'&&failuresSince<maxAttempts){
+   const delayMs=Math.min(BASE_BACKOFF_MS*Math.pow(2,Math.max(0,failuresSince-1)),MAX_BACKOFF_MS)
    const nextRetryAt=new Date(new Date(nowIso).getTime()+delayMs).toISOString()
-   db.prepare(`UPDATE worker_attempts SET status='failed_transient', next_retry_at=?, error=?, updated_at=? WHERE id=?`)
-    .run(nextRetryAt,result.reason,nowIso,attempt.id)
+   const upd=db.prepare(`UPDATE worker_attempts SET status='failed_transient', next_retry_at=?, error=?, updated_at=? WHERE id=? AND status='claimed' AND lease_owner=?`)
+    .run(nextRetryAt,result.reason,nowIso,attempt.id,ownerId)
+   if(Number(upd.changes)!==1) return 'fenced'
+   const app=get<Application|null>(db,'applications',appId,null)
    if(app){
     app.status='queued'
     app.updated=nowIso
-    app.events=[...app.events,{at:nowIso,text:`Transient error (attempt ${attempt.attempt_no}/${maxAttempts}); retry scheduled`}]
+    app.events=[...app.events,{at:nowIso,text:`Transient error (attempt ${failuresSince}/${maxAttempts}); retry scheduled`}]
     put(db,'applications',app.id,app)
    }
    return 'retried'
   }
 
   // Permanent failure or exhausted retries
-  db.prepare(`UPDATE worker_attempts SET status='failed_permanent', error=?, updated_at=? WHERE id=?`)
-   .run(result.reason,nowIso,attempt.id)
+  const upd=db.prepare(`UPDATE worker_attempts SET status='failed_permanent', error=?, updated_at=? WHERE id=? AND status='claimed' AND lease_owner=?`)
+   .run(result.reason,nowIso,attempt.id,ownerId)
+  if(Number(upd.changes)!==1) return 'fenced'
+  const app=get<Application|null>(db,'applications',appId,null)
   if(app){
    app.status='failed'
    app.updated=nowIso
@@ -886,16 +967,23 @@ export async function tick(
  }
 
  // 1. Periodic Gmail alert sync on its own independent schedule/lease.
- //    Job-alert leads are forwarded once to hooks.alerts; Gmail outages never block discovery.
+ //    Lead hashes/cursor are only acked AFTER hooks.alerts succeeds; mid-sync pause or outage retries later.
  const forceGmailSync=Boolean(opts.alerts)||Boolean(opts.gmailClient)
  if(tryAcquireGmailSyncLease(db,ownerId,nowIso,leaseMs,forceGmailSync,env)){
   try{
-   const synced=await syncInternal(db,{client:opts.gmailClient,alerts:opts.alerts,now:nowFn,env})
+   const synced=await syncInternal(db,{
+    client:opts.gmailClient,
+    alerts:opts.alerts,
+    now:nowFn,
+    env,
+    respectPause:true,
+    onLeads:async(leads)=>{
+     await hooks.alerts(leads)
+    },
+   },'leads')
    summary.syncedAlerts=synced.alerts.length
-   if(synced.leads.length>0&&!settings(db).paused){
-    await hooks.alerts(synced.leads)
-    summary.leadAlertsForwarded=synced.leads.length
-   }
+   if(synced.ok) summary.leadAlertsForwarded=synced.leads.length
+   if(synced.paused) summary.paused=true
   }catch(error){
    const cur=nowFn()
    const retryMs=Math.max(5,settings(db).intervalMinutes||60)*60_000
@@ -969,7 +1057,7 @@ export async function tick(
 
  // 3. Drain queued / retryable application attempts
  while(!settings(db).paused){
-  const claim=claimNextAttempt(db,ownerId,nowFn(),leaseMs,maxAttempts)
+  const claim=claimNextAttempt(db,ownerId,nowFn(),leaseMs,maxAttempts,connector)
   if(!claim) break
   if('skippedQuota' in claim){
    summary.skippedQuota++
@@ -981,8 +1069,9 @@ export async function tick(
 
   // Check closed/blocked/eligibility before sending
   if(app.job.closed||isBlockedCompany(app.job,currentSettings.filters?.blocked)){
-   releaseClaimWithoutSend(db,attempt.id,app.id,'ineligible','Job closed or blocked company',nowFn().toISOString())
-   summary.skippedIneligible++
+   if(releaseClaimWithoutSend(db,attempt.id,ownerId,app.id,'ineligible','Job closed or blocked company',nowFn().toISOString())){
+    summary.skippedIneligible++
+   }
    continue
   }
 
@@ -993,8 +1082,9 @@ export async function tick(
    eligible=false
   }
   if(!eligible){
-   releaseClaimWithoutSend(db,attempt.id,app.id,'ineligible','Recheck marked job ineligible',nowFn().toISOString())
-   summary.skippedIneligible++
+   if(releaseClaimWithoutSend(db,attempt.id,ownerId,app.id,'ineligible','Recheck marked job ineligible',nowFn().toISOString())){
+    summary.skippedIneligible++
+   }
    continue
   }
 
@@ -1005,7 +1095,9 @@ export async function tick(
    try{
     const fresh=await hooks.draft(app.job)
     packet=fresh
-    withImmediateTx(db,()=>{
+    const stillOwned=withImmediateTx(db,()=>{
+     const own=db.prepare(`SELECT 1 FROM worker_attempts WHERE id=? AND status='claimed' AND lease_owner=?`).get(attempt.id,ownerId)
+     if(!own) return false
      const latestApp=get<Application|null>(db,'applications',app.id,null)
      if(latestApp){
       latestApp.packet=fresh
@@ -1013,22 +1105,25 @@ export async function tick(
       put(db,'applications',app.id,latestApp)
      }
      delMeta(db,redraftKey)
+     return true
     })
+    if(!stillOwned) continue
    }catch(error){
     const curIso=nowFn().toISOString()
-    releaseClaimWithoutSend(db,attempt.id,app.id,'needs_answers','Could not refresh packet before retry',curIso)
-    createAttention(db,{
-     kind:'needs_answers',
-     dedupKey:`answers:${app.id}`,
-     title:`Packet refresh failed · ${app.job.company}`,
-     detail:`Could not rebuild packet for ${app.job.title}: ${sanitizeErrorMessage(error)}`,
-     action:'needs_answers',
-     applicationId:app.id,
-     url:app.job.url,
-     options:['retry','dismiss'],
-     now:curIso,
-    })
-    summary.skippedDrafts++
+    if(releaseClaimWithoutSend(db,attempt.id,ownerId,app.id,'needs_answers','Could not refresh packet before retry',curIso)){
+     createAttention(db,{
+      kind:'needs_answers',
+      dedupKey:`answers:${app.id}`,
+      title:`Packet refresh failed · ${app.job.company}`,
+      detail:`Could not rebuild packet for ${app.job.title}: ${sanitizeErrorMessage(error)}`,
+      action:'needs_answers',
+      applicationId:app.id,
+      url:app.job.url,
+      options:['retry','dismiss'],
+      now:curIso,
+     })
+     summary.skippedDrafts++
+    }
     continue
    }
   }
@@ -1036,45 +1131,48 @@ export async function tick(
   const missing=missingRequiredAnswers(app.job,packet,opts.profileAnswers)
   if(missing.length>0){
    const curIso=nowFn().toISOString()
-   releaseClaimWithoutSend(db,attempt.id,app.id,'needs_answers','Missing required application answers',curIso)
-   createAttention(db,{
-    kind:'needs_answers',
-    dedupKey:`answers:${app.id}`,
-    title:`Missing answers · ${app.job.company}`,
-    detail:`${missing.length} required question(s) need answers before submitting ${app.job.title}.`,
-    action:'needs_answers',
-    applicationId:app.id,
-    url:app.job.url,
-    options:['retry','dismiss'],
-    now:curIso,
-   })
-   summary.skippedAnswers++
+   if(releaseClaimWithoutSend(db,attempt.id,ownerId,app.id,'needs_answers','Missing required application answers',curIso)){
+    createAttention(db,{
+     kind:'needs_answers',
+     dedupKey:`answers:${app.id}`,
+     title:`Missing answers · ${app.job.company}`,
+     detail:`${missing.length} required question(s) need answers before submitting ${app.job.title}.`,
+     action:'needs_answers',
+     applicationId:app.id,
+     url:app.job.url,
+     options:['retry','dismiss'],
+     now:curIso,
+    })
+    summary.skippedAnswers++
+   }
    continue
   }
   if(app.job.coverRequired&&!packet.text.trim()){
    const curIso=nowFn().toISOString()
-   releaseClaimWithoutSend(db,attempt.id,app.id,'needs_answers','Missing required cover letter',curIso)
-   createAttention(db,{
-    kind:'needs_answers',
-    dedupKey:`cover:${app.id}`,
-    title:`Missing cover letter · ${app.job.company}`,
-    detail:`A cover letter is required before submitting ${app.job.title}.`,
-    action:'needs_answers',
-    applicationId:app.id,
-    url:app.job.url,
-    options:['retry','dismiss'],
-    now:curIso,
-   })
-   summary.skippedAnswers++
+   if(releaseClaimWithoutSend(db,attempt.id,ownerId,app.id,'needs_answers','Missing required cover letter',curIso)){
+    createAttention(db,{
+     kind:'needs_answers',
+     dedupKey:`cover:${app.id}`,
+     title:`Missing cover letter · ${app.job.company}`,
+     detail:`A cover letter is required before submitting ${app.job.title}.`,
+     action:'needs_answers',
+     applicationId:app.id,
+     url:app.job.url,
+     options:['retry','dismiss'],
+     now:curIso,
+    })
+    summary.skippedAnswers++
+   }
    continue
   }
 
   // Check connector support BEFORE marking send started -> unsupported jobs go straight to handoff!
   if(!connector.supports(app.job)){
    const curIso=nowFn().toISOString()
-   finalizeAttempt(
+   const outcome=finalizeAttempt(
     db,
     attempt,
+    ownerId,
     app.id,
     {
      ok:false,
@@ -1084,14 +1182,14 @@ export async function tick(
     curIso,
     maxAttempts,
    )
-   summary.handoffs++
+   if(outcome==='handoff') summary.handoffs++
    continue
   }
 
   // Atomic pre-send gate: re-check paused, quota, and lease ownership; stamp send_started_at BEFORE send!
   const canSend=markSendStartedAtomic(db,attempt.id,ownerId,nowFn(),leaseMs)
   if(!canSend){
-   releaseClaimWithoutSend(db,attempt.id,app.id,'queued','Paused or daily quota reached before send',nowFn().toISOString())
+   releaseClaimWithoutSend(db,attempt.id,ownerId,app.id,'queued','Paused or daily quota reached before send',nowFn().toISOString())
    if(settings(db).paused){
     summary.paused=true
    }else{
@@ -1114,7 +1212,7 @@ export async function tick(
     timeoutMs,
    },
   )
-  const outcome=finalizeAttempt(db,attempt,app.id,result,nowFn().toISOString(),maxAttempts)
+  const outcome=finalizeAttempt(db,attempt,ownerId,app.id,result,nowFn().toISOString(),maxAttempts)
   if(outcome==='succeeded') summary.succeeded++
   else if(outcome==='handoff') summary.handoffs++
   else if(outcome==='uncertain') summary.uncertain++
