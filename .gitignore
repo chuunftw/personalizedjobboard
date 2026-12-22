@@ -1,0 +1,16 @@
+node_modules/
+.next/
+*.tsbuildinfo
+next-env.d.ts
+.env*
+*.db*
+*.sqlite*
+*.log
+*.pdf
+*.docx
+*.pem
+*.key
+data/
+private/
+uploads/
+coverage/

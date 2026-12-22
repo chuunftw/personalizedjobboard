@@ -1,0 +1,19 @@
+# Integration contracts
+
+Use core/types.ts and core/store.ts. Dates are ISO strings. All service exports below are functions in the owning folder's index.ts. Async is fine. DB is the first argument unless noted. Use tests/<area>*.test.ts with temporary databases. No imports from other workstreams. Use dependency injection. Astra wires services in app/api/board/route.ts and runner.ts. No real data in fixtures, commits, logs or tests.
+
+A owns app except app/api, plus components/. Client POST /api/board JSON {action,...fields} or multipart for upload. Responses are direct JSON or {error:string} on failure. Actions and payloads below. Use a synthetic mock client for isolated testing only.
+- state returns {settings,profile,jobs,applications,attention,nextScan:string,scanning:boolean,lastScan?:string,gmail:object,usage:object}. settings {settings} saves. Other mutations return success then reload state.
+- search {query,filters,interpret:boolean} returns {jobs,filters,clarifications:string[]}. paste {url,title?,company?,description?}. preview {jobId} returns Packet. apply {jobId,packetId}. saveJob {jobId} toggles saved, state includes saved:string[].
+- upload multipart files named files. profile {profile} replaces reviewed profile. deleteFile {id}.
+- manual {job:Job,status,date}. correct {id,status}. resolve {id,value?:string}. sync, disconnect. Gmail connect via /api/gmail. Credentials are environment only.
+
+B owns documents/. Export profile(db):Profile, upload(db,files:File[]):Profile, saveProfile(db,profile:Profile), deleteFile(db,id), draft(db,job:Job,model:Model):Packet, download(db,packetId,name):Response. Persist packets under packets by id. Use /api/files/{packetId}/{encodedName}. Honor settings. Model result untrusted, null means offline. Use home for originals.
+
+C owns discovery/. Export scan(db,alerts:Alert[]):Job[] (also fetch settings.feeds), paste(db,input:{url:string,title?:string,company?:string,description?:string}):Job, search(db,query:string,filters:Filters,interpret:boolean,model:Model):{jobs:Job[],filters:Filters,clarifications:string[]}. Persist jobs under jobs by id. Use safe allowlisted feeds. Model search returns partial Filters, rank returns {scores:Record<string,number>}. Null fallback.
+
+D owns worker/ and app/api/gmail/. Export from worker/index.ts (library only) enqueue(db,job:Job,packet:Packet), tick(db,hooks), state(db):{applications:Application[],attention:Attention[],nextScan:string,scanning:boolean,lastScan?:string,gmail:object}, manual(db,job:Job,status:string,date:string), correct(db,id,status), resolve(db,id,value?:string), sync(db):Alert[], disconnect(db). hooks={scan:(alerts:Alert[])=>Promise<Job[]>,draft:(job:Job)=>Promise<Packet>,eligible:(job:Job)=>Promise<boolean>,alerts:(alerts:Alert[])=>Promise<void>}. Astra runner calls tick every 10s. Store applications under applications. Gmail expected address env GMAIL_EXPECTED_EMAIL. Keep auth callback inside app/api/gmail. Document env and API details.
+
+E owns providers/. Export createModel(db):Model and usage(db):{spent:number,reserved:number,limit:number}. Inputs search {query,filters}, rank {query,jobs}, draft {job,facts}, classify {text}. Outputs partial Filters, {scores:Record<string,number>} 0-100, {factIds:string[]}, {event:string} respectively. Return null for fallback. Keys from environment only.
+
+All builders use local Karpathy Guidelines. Keep changes focused and independently tested. Check skill availability before work. Never commit personal paths or private data. Use the repository no-reply author. Do not change package files without coordination.
