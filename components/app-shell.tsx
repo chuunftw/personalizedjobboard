@@ -18,7 +18,7 @@ import {
 export function WorkerStatusBadge() {
   const { state, apiError, nowMs } = useBoard()
 
-  if (apiError && !state) {
+  if ((apiError && !state) || state?.workerOnline === false) {
     return (
       <div className="worker-badge" role="status" aria-live="polite">
         <span className="status-dot offline" aria-hidden="true" />
@@ -69,6 +69,15 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     setNavOpen(false)
   }, [pathname])
 
+  useEffect(() => {
+    if (!navOpen) return
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setNavOpen(false)
+    }
+    document.addEventListener('keydown', onKeyDown)
+    return () => document.removeEventListener('keydown', onKeyDown)
+  }, [navOpen])
+
   const navItems = [
     { href: '/', label: 'Find jobs', icon: SearchIcon, count: state?.jobs.length },
     { href: '/applications', label: 'Applications', icon: BriefcaseIcon, count: state?.applications.length },
@@ -78,6 +87,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   ]
 
   const isLive = Boolean(state?.settings.live)
+  const workerOffline = Boolean((apiError && !state) || state?.workerOnline === false)
   const spent = typeof state?.usage.spent === 'number' ? state.usage.spent : 0
   const limit = typeof state?.usage.limit === 'number' ? state.usage.limit : 0
 
@@ -98,7 +108,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           >
             <MenuIcon size={18} />
           </button>
-          <span className="brand-name">Fieldnote Board</span>
+          <span className="brand-name">Personal Job Board</span>
         </div>
         <WorkerStatusBadge />
       </div>
@@ -111,14 +121,11 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
       <aside className={`sidebar${navOpen ? ' open' : ''}`} aria-label="Primary navigation">
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-          <Link href="/" className="brand">
+          <Link href="/" className="brand" onClick={() => setNavOpen(false)}>
             <span className="brand-mark" aria-hidden="true">
               <BriefcaseIcon size={16} />
             </span>
-            <span>
-              <span className="brand-name">Fieldnote Board</span>
-              <span className="brand-sub">Personal desk</span>
-            </span>
+            <span className="brand-name">Personal Job Board</span>
           </Link>
           {navOpen && (
             <button
@@ -143,6 +150,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                 href={item.href}
                 className={`nav-link${active ? ' active' : ''}`}
                 aria-current={active ? 'page' : undefined}
+                onClick={() => setNavOpen(false)}
               >
                 <Icon size={16} />
                 <span>{item.label}</span>
@@ -160,7 +168,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           <div className="worker-row">
             <span
               className={`status-dot ${
-                apiError && !state
+                workerOffline
                   ? 'offline'
                   : state?.scanning
                     ? 'scanning'
@@ -173,7 +181,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               aria-hidden="true"
             />
             <span>
-              {apiError && !state
+              {workerOffline
                 ? 'Worker offline'
                 : state?.scanning
                   ? 'Scanning feeds'
@@ -189,13 +197,15 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             <div className="worker-kv">
               <span>Next scan</span>
               <span className="mono">
-                {state?.scanning
-                  ? 'Now'
-                  : state?.settings.paused
-                    ? 'Paused'
-                    : state
-                      ? formatCountdown(state.nextScan, nowMs)
-                      : '-'}
+                {workerOffline
+                  ? 'Offline'
+                  : state?.scanning
+                    ? 'Now'
+                    : state?.settings.paused
+                      ? 'Paused'
+                      : state
+                        ? formatCountdown(state.nextScan, nowMs)
+                        : '-'}
               </span>
             </div>
             <div className="worker-kv">

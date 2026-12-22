@@ -11,6 +11,7 @@ import {
   formatAge,
   formatPay,
   groupAttention,
+  humanizeAttentionAction,
   isDueUrgent,
   splitCommaList,
   toggleListValue,
@@ -132,7 +133,7 @@ export function FindJobsView() {
     searchResults,
     setSearchResults,
     clarifications,
-    setClarifications,
+    clearSearch,
     interpretEnabled,
     setInterpretEnabled,
     runSearch,
@@ -205,10 +206,7 @@ export function FindJobsView() {
   )
 
   const handleClearSearch = () => {
-    setSearchQuery('')
-    setDraftFilters({ ...(state?.settings.filters ?? {}) })
-    setSearchResults(null)
-    setClarifications([])
+    clearSearch()
   }
 
   const handlePasteSubmit = async (event: React.FormEvent) => {
@@ -265,9 +263,7 @@ export function FindJobsView() {
       <header className="page-header">
         <div>
           <h1 className="page-title">Find jobs</h1>
-          <p className="page-subtitle">
-            Search open roles, adjust extracted filters, and review each application packet before submitting.
-          </p>
+          <p className="page-subtitle">Open roles and application packets.</p>
         </div>
         <div className="header-actions">
           <WorkerStatusBadge />
@@ -333,7 +329,7 @@ export function FindJobsView() {
             <span className="field-label">Published description (optional)</span>
             <textarea
               className="textarea"
-              placeholder="Paste the published role summary if the source blocks fetching."
+              placeholder="Published role summary (if fetching fails)"
               value={pasteDescription}
               onChange={(e) => setPasteDescription(e.target.value)}
             />
@@ -394,7 +390,7 @@ export function FindJobsView() {
                   checked={interpretEnabled}
                   onChange={(e) => setInterpretEnabled(e.target.checked)}
                 />
-                <span>Extract filters from plain English</span>
+                <span>Parse plain-English filters</span>
               </label>
 
               {searchResults !== null && (
@@ -725,8 +721,8 @@ export function FindJobsView() {
                 </p>
                 <p className="empty-detail">
                   {tab === 'saved'
-                    ? 'Bookmark roles from the list to keep them here for later review.'
-                    : 'Loosen your search filters, paste a posting directly, or wait for the next worker scan.'}
+                    ? 'Bookmark roles to keep them here.'
+                    : 'Adjust filters, paste a posting, or wait for the next scan.'}
                 </p>
               </div>
             ) : (
@@ -738,7 +734,7 @@ export function FindJobsView() {
                   <article key={job.id} className={`job-row${job.closed ? ' closed' : ''}`}>
                     <div className="job-main">
                       <div className="job-title-line">
-                        <div className="job-title-trigger">
+                        <DescriptionPopover job={job}>
                           <button
                             type="button"
                             className="job-title-btn"
@@ -746,8 +742,7 @@ export function FindJobsView() {
                           >
                             {job.title}
                           </button>
-                          <DescriptionPopover job={job} />
-                        </div>
+                        </DescriptionPopover>
                         {typeof job.score === 'number' && (
                           <span className={`score-pill${job.score >= 80 ? ' high' : ''}`}>
                             {Math.round(job.score)}
@@ -826,7 +821,7 @@ export function FindJobsView() {
             </div>
             {attentionSummary.length === 0 ? (
               <p className="field-hint" style={{ margin: 0 }}>
-                No open deadlines or decisions right now.
+                No open items.
               </p>
             ) : (
               <div className="summary-list">
@@ -836,7 +831,7 @@ export function FindJobsView() {
                     <div className="summary-item-meta">
                       <span>{item.due ? 'Due soon' : 'Decision'}</span>
                       <span className="mono" style={isDueUrgent(item.due, nowMs) ? { color: 'var(--warn-ink)' } : undefined}>
-                        {item.due ? formatAge(item.due, nowMs) : item.action}
+                        {item.due ? formatAge(item.due, nowMs) : humanizeAttentionAction(item.action)}
                       </span>
                     </div>
                   </div>
@@ -854,7 +849,7 @@ export function FindJobsView() {
             </div>
             {recentApplications.length === 0 ? (
               <p className="field-hint" style={{ margin: 0 }}>
-                Applications you review or add will appear here.
+                Reviewed and added applications appear here.
               </p>
             ) : (
               <div className="summary-list">

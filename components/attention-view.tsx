@@ -1,26 +1,46 @@
 'use client'
 
 import { useMemo, useState } from 'react'
-import type { Attention } from '../core/types'
+import type { Application, Attention } from '../core/types'
 import { WorkerStatusBadge } from './app-shell'
 import { useBoard } from './board-context'
-import { formatDateTime, groupAttention, isDueUrgent, safeHref } from './format'
+import {
+  attentionLinkLabel,
+  attentionPlaceholder,
+  formatDateTime,
+  groupAttention,
+  humanizeAttentionAction,
+  humanizeAttentionOption,
+  isDueUrgent,
+  isMultiOptionAction,
+  isSingleOptionAction,
+  safeHref,
+} from './format'
 import { ClockIcon, ExternalLinkIcon } from './icons'
 
 function AttentionCard({
   item,
+  applications,
   urgent,
   busy,
   onResolve,
 }: {
   item: Attention
+  applications: Application[]
   urgent: boolean
   busy: boolean
   onResolve: (id: string, value?: string) => Promise<void>
 }) {
-  const [selectedOption, setSelectedOption] = useState(() => item.options?.[0] ?? '')
+  // Never preselect consequential choices; require explicit selection when multiple options exist.
+  const [selectedOption, setSelectedOption] = useState('')
   const href = safeHref(item.url)
-  const hasOptions = Array.isArray(item.options) && item.options.length > 0
+  const hasMultiple = isMultiOptionAction(item)
+  const hasSingle = isSingleOptionAction(item)
+  const singleOption = hasSingle ? item.options?.[0] : undefined
+  const linkText = attentionLinkLabel(item)
+  const actionLabel = singleOption
+    ? humanizeAttentionOption(singleOption, applications, item.action)
+    : humanizeAttentionAction(item.action)
 
   return (
     <article className={`attention-card${urgent ? ' urgent' : ''}`}>
@@ -37,45 +57,53 @@ function AttentionCard({
       <p style={{ margin: 0, fontSize: 13, color: 'var(--text-secondary)' }}>{item.detail}</p>
 
       <div className="attention-footer">
-        {hasOptions && (
+        {href && (
+          <a
+            href={href}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="btn btn-sm"
+          >
+            {linkText}
+            <ExternalLinkIcon size={13} />
+          </a>
+        )}
+
+        {hasMultiple ? (
           <>
             <label htmlFor={`opt-${item.id}`} className="sr-only">
               Select resolution for {item.title}
             </label>
             <select
               id={`opt-${item.id}`}
-              className="select"
-              style={{ maxWidth: 220, height: 34, minHeight: 34 }}
+              className="select attention-select"
               value={selectedOption}
               onChange={(e) => setSelectedOption(e.target.value)}
             >
+              <option value="">{attentionPlaceholder(item.action)}</option>
               {item.options?.map((option) => (
                 <option key={option} value={option}>
-                  {option}
+                  {humanizeAttentionOption(option, applications, item.action)}
                 </option>
               ))}
             </select>
+            <button
+              type="button"
+              className="btn btn-primary btn-sm"
+              disabled={busy || !selectedOption}
+              onClick={() => void onResolve(item.id, selectedOption)}
+            >
+              {busy ? 'Saving' : actionLabel}
+            </button>
           </>
-        )}
-
-        {href && !hasOptions ? (
-          <a
-            href={href}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="btn btn-primary btn-sm"
-          >
-            {item.action || 'Open'}
-            <ExternalLinkIcon size={13} />
-          </a>
         ) : (
           <button
             type="button"
             className="btn btn-primary btn-sm"
-            disabled={busy || (hasOptions && !selectedOption)}
-            onClick={() => void onResolve(item.id, hasOptions ? selectedOption : undefined)}
+            disabled={busy}
+            onClick={() => void onResolve(item.id, singleOption)}
           >
-            {busy ? 'Saving' : item.action || 'Resolve'}
+            {busy ? 'Saving' : actionLabel}
           </button>
         )}
       </div>
@@ -87,6 +115,7 @@ export function AttentionView() {
   const { state, loading, nowMs, resolveAttention } = useBoard()
   const [busyId, setBusyId] = useState<string | null>(null)
 
+  const applications = state?.applications ?? []
   const { dueSoon, decisions } = useMemo(
     () => groupAttention(state?.attention ?? []),
     [state?.attention],
@@ -103,9 +132,7 @@ export function AttentionView() {
       <header className="page-header">
         <div>
           <h1 className="page-title">Needs attention</h1>
-          <p className="page-subtitle">
-            Time-sensitive deadlines and open decisions grouped so each item takes one action.
-          </p>
+          <p className="page-subtitle">Deadlines and open decisions.</p>
         </div>
         <div className="header-actions">
           <WorkerStatusBadge />
@@ -130,7 +157,7 @@ export function AttentionView() {
             {dueSoon.length === 0 ? (
               <div className="card">
                 <p className="field-hint" style={{ margin: 0 }}>
-                  No upcoming deadlines detected.
+                  No upcoming deadlines.
                 </p>
               </div>
             ) : (
@@ -139,6 +166,7 @@ export function AttentionView() {
                   <AttentionCard
                     key={item.id}
                     item={item}
+                    applications={applications}
                     urgent={isDueUrgent(item.due, nowMs)}
                     busy={busyId === item.id}
                     onResolve={handleResolve}
@@ -158,7 +186,7 @@ export function AttentionView() {
             {decisions.length === 0 ? (
               <div className="card">
                 <p className="field-hint" style={{ margin: 0 }}>
-                  No pending decisions waiting on your input.
+                  No open decisions.
                 </p>
               </div>
             ) : (
@@ -167,6 +195,7 @@ export function AttentionView() {
                   <AttentionCard
                     key={item.id}
                     item={item}
+                    applications={applications}
                     urgent={false}
                     busy={busyId === item.id}
                     onResolve={handleResolve}

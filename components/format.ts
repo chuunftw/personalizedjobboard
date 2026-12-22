@@ -250,3 +250,108 @@ export function isDueUrgent(dueIso?: string, nowMs = Date.now()): boolean {
   if (Number.isNaN(ms)) return false
   return ms - nowMs <= 48 * 3_600_000
 }
+
+export function jobsSignature(jobs: Job[]): string {
+  return JSON.stringify(
+    jobs.map((job) => [
+      job.id,
+      job.title,
+      job.company,
+      job.url,
+      job.source,
+      job.location,
+      job.mode ?? '',
+      job.pay ?? null,
+      job.currency ?? '',
+      job.period ?? '',
+      job.term ?? '',
+      job.posted ?? '',
+      Boolean(job.closed),
+      job.score ?? null,
+      job.reasons ?? [],
+      job.description ?? '',
+    ]),
+  )
+}
+
+const ATTENTION_ACTION_LABELS: Record<string, string> = {
+  manual_handoff: 'Manual handoff',
+  reconcile_submission: 'Verify submission',
+  needs_answers: 'Add answers',
+  apply_failed: 'Review failure',
+  deadline: 'Mark done',
+  review_unmatched: 'Review alert',
+  resolve_conflict: 'Resolve conflict',
+  review_match: 'Match application',
+}
+
+const ATTENTION_OPTION_LABELS: Record<string, string> = {
+  mark_applied: 'Mark applied',
+  confirm_submitted: 'Confirm submitted',
+  retry_safe: 'Retry submission',
+  mark_failed: 'Mark failed',
+  retry: 'Retry',
+  dismiss: 'Dismiss',
+  ignore: 'Ignore alert',
+  done: 'Mark done',
+  offer: 'Offer',
+  rejected: 'Rejected',
+  withdrawn: 'Withdrawn',
+}
+
+function titleizeKey(raw: string): string {
+  const spaced = raw.replace(/[_-]+/g, ' ').trim()
+  if (!spaced) return 'Resolve'
+  return spaced.charAt(0).toUpperCase() + spaced.slice(1)
+}
+
+export function humanizeAttentionAction(action: string): string {
+  const key = action.trim().toLowerCase()
+  return ATTENTION_ACTION_LABELS[key] ?? titleizeKey(action)
+}
+
+export function humanizeAttentionOption(
+  option: string,
+  applications: Application[] = [],
+  action?: string,
+): string {
+  const key = option.trim().toLowerCase()
+  if (ATTENTION_OPTION_LABELS[key]) {
+    return ATTENTION_OPTION_LABELS[key]
+  }
+  const app = applications.find((item) => item.id === option || item.job.id === option)
+  if (app) {
+    return `${app.job.company}: ${app.job.title}`
+  }
+  if (action === 'review_match') {
+    return option.length > 24 ? `${option.slice(0, 21)}...` : option
+  }
+  return titleizeKey(option)
+}
+
+export function attentionLinkLabel(item: Attention): string {
+  const href = safeHref(item.url)
+  if (!href) return 'Open link'
+  if (href.includes('mail.google.com')) return 'Open email'
+  if (item.action === 'manual_handoff') return 'Open employer form'
+  if (item.action === 'reconcile_submission' || item.action === 'needs_answers' || item.action === 'apply_failed') {
+    return 'Open posting'
+  }
+  if (item.due) return 'Open link'
+  return 'Open posting'
+}
+
+export function isSingleOptionAction(item: Attention): boolean {
+  return Array.isArray(item.options) && item.options.length === 1
+}
+
+export function isMultiOptionAction(item: Attention): boolean {
+  return Array.isArray(item.options) && item.options.length > 1
+}
+
+export function attentionPlaceholder(action: string): string {
+  if (action === 'review_match') return 'Select application...'
+  if (action === 'resolve_conflict') return 'Select outcome...'
+  if (action === 'reconcile_submission') return 'Select verification result...'
+  return 'Select action...'
+}

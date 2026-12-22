@@ -2,6 +2,8 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createBoardClient, BoardApiError } from '../components/board-api'
 import {
+  attentionLinkLabel,
+  attentionPlaceholder,
   countActiveFilters,
   descriptionExcerpt,
   filterApplications,
@@ -10,6 +12,11 @@ import {
   formatPay,
   getGmailLink,
   groupAttention,
+  humanizeAttentionAction,
+  humanizeAttentionOption,
+  isMultiOptionAction,
+  isSingleOptionAction,
+  jobsSignature,
   safeHref,
   splitCommaList,
   splitLines,
@@ -96,8 +103,70 @@ test('filterApplications searches company/role/source/date/status and extracts G
 test('groupAttention splits items into dueSoon (chronological) and decisions', () => {
   const state = createSyntheticBoardState(Date.parse('2026-12-22T12:00:00.000Z'))
   const grouped = groupAttention(state.attention)
-  assert.deepEqual(grouped.dueSoon.map((i) => i.id), ['att-1', 'att-3'])
-  assert.deepEqual(grouped.decisions.map((i) => i.id), ['att-2'])
+  assert.deepEqual(grouped.dueSoon.map((i) => i.id), ['att-1'])
+  assert.deepEqual(grouped.decisions.map((i) => i.id), ['att-2', 'att-3', 'att-4'])
+})
+
+test('attention helpers humanize worker machine keys, map review_match IDs, and label links', () => {
+  const state = createSyntheticBoardState(Date.parse('2026-12-22T12:00:00.000Z'))
+  assert.equal(humanizeAttentionAction('manual_handoff'), 'Manual handoff')
+  assert.equal(humanizeAttentionAction('reconcile_submission'), 'Verify submission')
+  assert.equal(humanizeAttentionAction('deadline'), 'Mark done')
+  assert.equal(humanizeAttentionAction('review_match'), 'Match application')
+  assert.equal(humanizeAttentionAction('resolve_conflict'), 'Resolve conflict')
+
+  assert.equal(humanizeAttentionOption('confirm_submitted'), 'Confirm submitted')
+  assert.equal(humanizeAttentionOption('retry_safe'), 'Retry submission')
+  assert.equal(humanizeAttentionOption('mark_applied'), 'Mark applied')
+  assert.equal(humanizeAttentionOption('done'), 'Mark done')
+  assert.equal(humanizeAttentionOption('ignore'), 'Ignore alert')
+  assert.equal(
+    humanizeAttentionOption('app-1', state.applications, 'review_match'),
+    'Willow Labs: Software engineering intern',
+  )
+
+  const deadline = state.attention.find((i) => i.id === 'att-1')!
+  const reconcile = state.attention.find((i) => i.id === 'att-2')!
+  const handoff = state.attention.find((i) => i.id === 'att-3')!
+  const ambiguous = state.attention.find((i) => i.id === 'att-4')!
+  assert.equal(isSingleOptionAction(deadline), true)
+  assert.equal(isMultiOptionAction(deadline), false)
+  assert.equal(isMultiOptionAction(reconcile), true)
+  assert.equal(attentionLinkLabel(handoff), 'Open employer form')
+  assert.equal(attentionLinkLabel(reconcile), 'Open posting')
+  assert.equal(attentionLinkLabel(ambiguous), 'Open email')
+  assert.equal(attentionPlaceholder('review_match'), 'Select application...')
+  assert.equal(attentionPlaceholder('reconcile_submission'), 'Select verification result...')
+})
+
+test('jobsSignature detects job additions and field changes', () => {
+  const state = createSyntheticBoardState(Date.parse('2026-12-22T12:00:00.000Z'))
+  const sig1 = jobsSignature(state.jobs)
+  const sig2 = jobsSignature(state.jobs)
+  assert.equal(sig1, sig2)
+
+  const changedPay = state.jobs.map((j, idx) => (idx === 0 ? { ...j, pay: 99 } : j))
+  assert.notEqual(sig1, jobsSignature(changedPay))
+})
+
+test('boardClient search sends background:true and interpret:false when requested', async () => {
+  const bodies: Record<string, unknown>[] = []
+  const handler = createMockBoardHandler()
+  const client = createBoardClient(async (_input, init) => {
+    const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+    bodies.push(body)
+    const result = handler(body)
+    return new Response(JSON.stringify(result.json), { status: result.status })
+  })
+
+  await client.search('remote', { modes: ['Remote'] }, false, { background: true })
+  assert.deepEqual(bodies[0], {
+    action: 'search',
+    query: 'remote',
+    filters: { modes: ['Remote'] },
+    interpret: false,
+    background: true,
+  })
 })
 
 test('boardClient posts JSON actions and multipart upload per CONTRACTS.md', async () => {
@@ -133,7 +202,7 @@ test('boardClient posts JSON actions and multipart upload per CONTRACTS.md', asy
   await client.toggleSaveJob('job-3')
   await client.pasteJob({ url: 'https://example.org/jobs/pasted-1', title: 'QA engineer' })
   await client.correctApplication('app-2', 'Interview')
-  await client.resolveAttention('att-2', 'May 2027')
+  await client.resolveAttention('att-2', 'confirm_submitted')
   await client.saveSettings({ ...initial.settings, paused: true, dailyCap: 3 })
   await client.uploadFiles([
     new File(['a'], 'resume.txt', { type: 'text/plain' }),

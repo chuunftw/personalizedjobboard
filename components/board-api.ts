@@ -56,8 +56,19 @@ export function createBoardClient(fetcher: FetchLike = (...args) => fetch(...arg
     saveSettings(settings: Settings) {
       return post<Record<string, unknown>>({ action: 'settings', settings })
     },
-    search(query: string, filters: Filters, interpret: boolean) {
-      return post<SearchResponse>({ action: 'search', query, filters, interpret })
+    search(
+      query: string,
+      filters: Filters,
+      interpret: boolean,
+      opts?: { background?: boolean },
+    ) {
+      return post<SearchResponse>({
+        action: 'search',
+        query,
+        filters,
+        interpret,
+        ...(opts?.background ? { background: true } : {}),
+      })
     },
     pasteJob(input: PasteInput) {
       return post<Record<string, unknown>>({ action: 'paste', ...input })

@@ -149,9 +149,7 @@ export function ProfileView() {
       <header className="page-header">
         <div>
           <h1 className="page-title">Profile</h1>
-          <p className="page-subtitle">
-            Upload source documents, resolve conflicting statements, verify facts, and maintain reusable application answers.
-          </p>
+          <p className="page-subtitle">Documents, verified facts, and saved answers.</p>
         </div>
         <div className="header-actions">
           <WorkerStatusBadge />
@@ -186,7 +184,7 @@ export function ProfileView() {
                   Source documents
                 </h2>
                 <p className="field-hint" style={{ margin: '4px 0 0' }}>
-                  Drop one or more resumes, transcripts, or notes to extract candidate facts.
+                  Resumes, transcripts, or notes.
                 </p>
               </div>
               <span className="nav-count">{draft.files.length}</span>
@@ -220,7 +218,7 @@ export function ProfileView() {
                 {uploading ? 'Uploading files' : 'Drag and drop files here, or click to browse'}
               </div>
               <div className="field-hint">
-                Supports multiple files at once. Extracted previews and parsing errors appear below.
+                Multiple files supported.
               </div>
               <input
                 ref={fileInputRef}
@@ -281,7 +279,7 @@ export function ProfileView() {
                 </h2>
               </div>
               <p style={{ margin: 0, fontSize: 13 }}>
-                These facts disagree with another uploaded document. Edit the text, mark verified, or remove the outdated entry before saving.
+                Edit, verify, or remove conflicting entries before saving.
               </p>
               <div className="fact-list">
                 {conflicts.map((fact) => (
@@ -327,7 +325,7 @@ export function ProfileView() {
                   Profile facts
                 </h2>
                 <p className="field-hint" style={{ margin: '4px 0 0' }}>
-                  Only verified facts are eligible when drafting application packets.
+                  Verified facts are included in packets.
                 </p>
               </div>
               <span className="nav-count">
@@ -430,7 +428,7 @@ export function ProfileView() {
                   Saved answers
                 </h2>
                 <p className="field-hint" style={{ margin: '4px 0 0' }}>
-                  Reusable answers for common application questions such as work authorization or availability.
+                  Reused on matching application questions.
                 </p>
               </div>
               <span className="nav-count">{answerEntries.length}</span>

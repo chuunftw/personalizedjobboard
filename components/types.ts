@@ -34,6 +34,7 @@ export type BoardState = {
   nextScan: string
   scanning: boolean
   lastScan?: string
+  workerOnline?: boolean
   gmail: GmailStatus
   usage: UsageSummary
 }

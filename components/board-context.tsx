@@ -11,6 +11,7 @@ import {
 } from 'react'
 import { defaults, type Filters, type Job, type Packet, type Profile, type Settings } from '../core/types'
 import { boardClient, BoardApiError } from './board-api'
+import { jobsSignature } from './format'
 import type { BoardState, ManualApplicationInput, PasteInput, SearchResponse } from './types'
 
 export type ToastMessage = {
@@ -51,6 +52,7 @@ type BoardContextValue = {
   setSearchResults: (jobs: Job[] | null) => void
   clarifications: string[]
   setClarifications: (items: string[]) => void
+  clearSearch: () => void
   interpretEnabled: boolean
   setInterpretEnabled: (enabled: boolean) => void
 }
@@ -77,6 +79,7 @@ function normalizeState(raw: BoardState): BoardState {
     nextScan: typeof raw.nextScan === 'string' ? raw.nextScan : '',
     scanning: Boolean(raw.scanning),
     lastScan: typeof raw.lastScan === 'string' ? raw.lastScan : undefined,
+    workerOnline: typeof raw.workerOnline === 'boolean' ? raw.workerOnline : undefined,
     gmail: raw.gmail && typeof raw.gmail === 'object' ? raw.gmail : {},
     usage: raw.usage && typeof raw.usage === 'object' ? raw.usage : {},
   }
@@ -101,6 +104,11 @@ export function BoardProvider({ children }: { children: React.ReactNode }) {
   const [toasts, setToasts] = useState<ToastMessage[]>([])
   const toastSeq = useRef(1)
   const filtersSeeded = useRef(false)
+  const appliedSearchRef = useRef<{ query: string; filters: Filters } | null>(null)
+  const lastJobsSigRef = useRef<string | null>(null)
+  const searchInFlightRef = useRef(false)
+  const pendingResearchRef = useRef(false)
+  const searchSeqRef = useRef(0)
 
   const [searchQuery, setSearchQuery] = useState('')
   const [draftFilters, setDraftFilters] = useState<Filters>({})
@@ -120,14 +128,51 @@ export function BoardProvider({ children }: { children: React.ReactNode }) {
     }, tone === 'error' ? 5200 : 3200)
   }, [])
 
+  const runBackgroundSearch = useCallback(async () => {
+    const applied = appliedSearchRef.current
+    if (!applied) return
+    if (searchInFlightRef.current) {
+      pendingResearchRef.current = true
+      return
+    }
+    const seq = ++searchSeqRef.current
+    searchInFlightRef.current = true
+    pendingResearchRef.current = false
+    try {
+      const result = await boardClient.search(applied.query, applied.filters, false, {
+        background: true,
+      })
+      if (seq === searchSeqRef.current && appliedSearchRef.current !== null) {
+        setSearchResults(Array.isArray(result.jobs) ? result.jobs : [])
+      }
+    } catch {
+      // Quietly ignore background re-evaluation errors during polling.
+    } finally {
+      if (seq === searchSeqRef.current) {
+        searchInFlightRef.current = false
+        if (pendingResearchRef.current && appliedSearchRef.current !== null) {
+          pendingResearchRef.current = false
+          void runBackgroundSearch()
+        }
+      }
+    }
+  }, [])
+
   const fetchState = useCallback(async (signal?: AbortSignal): Promise<BoardState | null> => {
     try {
       const next = normalizeState(await boardClient.getState(signal))
+      const nextSig = jobsSignature(next.jobs)
+      const jobsChanged = lastJobsSigRef.current !== null && lastJobsSigRef.current !== nextSig
+      lastJobsSigRef.current = nextSig
+
       setState(next)
       setApiError(null)
       if (!filtersSeeded.current) {
         filtersSeeded.current = true
         setDraftFilters({ ...(next.settings.filters ?? {}) })
+      }
+      if (jobsChanged && appliedSearchRef.current !== null) {
+        void runBackgroundSearch()
       }
       return next
     } catch (err) {
@@ -137,7 +182,7 @@ export function BoardProvider({ children }: { children: React.ReactNode }) {
     } finally {
       setLoading(false)
     }
-  }, [])
+  }, [runBackgroundSearch])
 
   // Initial load + background poll every 10s (preserves focus, scroll, filters, and open previews)
   useEffect(() => {
@@ -187,8 +232,19 @@ export function BoardProvider({ children }: { children: React.ReactNode }) {
 
   const runSearch = useCallback(
     async (query: string, filters: Filters, interpret: boolean): Promise<SearchResponse | null> => {
+      const seq = ++searchSeqRef.current
+      searchInFlightRef.current = true
+      pendingResearchRef.current = false
+      const submittedFilters = structuredClone(filters)
+      appliedSearchRef.current = { query, filters: submittedFilters }
       try {
-        const result = await boardClient.search(query, filters, interpret)
+        const result = await boardClient.search(query, submittedFilters, interpret)
+        if (seq !== searchSeqRef.current) return null
+        const resolvedFilters =
+          result.filters && typeof result.filters === 'object'
+            ? structuredClone(result.filters)
+            : submittedFilters
+        appliedSearchRef.current = { query, filters: resolvedFilters }
         setSearchResults(Array.isArray(result.jobs) ? result.jobs : [])
         if (result.filters && typeof result.filters === 'object') {
           setDraftFilters(result.filters)
@@ -196,12 +252,33 @@ export function BoardProvider({ children }: { children: React.ReactNode }) {
         setClarifications(Array.isArray(result.clarifications) ? result.clarifications : [])
         return result
       } catch (err) {
-        notify(getErrorMessage(err), 'error')
+        if (seq === searchSeqRef.current) {
+          notify(getErrorMessage(err), 'error')
+        }
         return null
+      } finally {
+        if (seq === searchSeqRef.current) {
+          searchInFlightRef.current = false
+          if (pendingResearchRef.current && appliedSearchRef.current !== null) {
+            pendingResearchRef.current = false
+            void runBackgroundSearch()
+          }
+        }
       }
     },
-    [notify],
+    [notify, runBackgroundSearch],
   )
+
+  const clearSearch = useCallback(() => {
+    searchSeqRef.current += 1
+    searchInFlightRef.current = false
+    pendingResearchRef.current = false
+    appliedSearchRef.current = null
+    setSearchQuery('')
+    setDraftFilters({ ...(state?.settings.filters ?? {}) })
+    setSearchResults(null)
+    setClarifications([])
+  }, [state?.settings.filters])
 
   const pasteJob = useCallback(
     (input: PasteInput) => mutate(() => boardClient.pasteJob(input), 'Posting added'),
@@ -310,6 +387,7 @@ export function BoardProvider({ children }: { children: React.ReactNode }) {
       setSearchResults,
       clarifications,
       setClarifications,
+      clearSearch,
       interpretEnabled,
       setInterpretEnabled,
     }),
@@ -340,6 +418,7 @@ export function BoardProvider({ children }: { children: React.ReactNode }) {
       draftFilters,
       searchResults,
       clarifications,
+      clearSearch,
       interpretEnabled,
     ],
   )
