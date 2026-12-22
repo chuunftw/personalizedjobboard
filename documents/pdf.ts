@@ -1,4 +1,7 @@
-import { PDFDocument, StandardFonts, rgb, type PDFFont } from 'pdf-lib'
+import { existsSync, readdirSync, readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import fontkit from '@pdf-lib/fontkit'
+import { PDFDocument, StandardFonts, rgb, type PDFFont, type PDFPage } from 'pdf-lib'
 import { cleanUnicode } from './hygiene'
 import type { FormattedResume } from './skills'
 
@@ -7,38 +10,259 @@ const PAGE_HEIGHT = 792 // US Letter 11in
 const MARGIN = 47 // ~0.65in (within ATS 0.5"-1" recommendation)
 const CONTENT_WIDTH = PAGE_WIDTH - MARGIN * 2
 
-export function toWinAnsiSafe(text: string): string {
-  const cleaned = cleanUnicode(text).text
-  // Map common punctuation outside basic ASCII / safe WinAnsi to clean ASCII equivalents.
-  const normalized = cleaned
-    .replace(/[•·▪◦‣]/g, '-')
-    .replace(/[–—]/g, '-')
-    .replace(/[‘’]/g, "'")
-    .replace(/[“”]/g, '"')
-    .replace(/…/g, '...')
-    .replace(/→/g, ':')
-  // Strip any remaining non-WinAnsi characters so pdf-lib never throws.
-  return normalized.replace(/[^\x20-\x7E\xA0-\xFF]/g, '')
+const REGULAR_FONT_CANDIDATES = [
+  'arial.ttf',
+  'calibri.ttf',
+  'segoeui.ttf',
+  'dejavusans.ttf',
+  'liberationsans-regular.ttf',
+  'notosans-regular.ttf',
+]
+
+const BOLD_FONT_CANDIDATES = [
+  'arialbd.ttf',
+  'calibrib.ttf',
+  'segoeuib.ttf',
+  'dejavusans-bold.ttf',
+  'liberationsans-bold.ttf',
+  'notosans-bold.ttf',
+]
+
+const FALLBACK_REGULAR_CANDIDATES = [
+  'malgun.ttf',
+  'nirmala.ttf',
+  'tahoma.ttf',
+  'micross.ttf',
+  'seguisym.ttf',
+  'segoeui.ttf',
+  'arial.ttf',
+  'dejavusans.ttf',
+  'notosans-regular.ttf',
+]
+
+const FALLBACK_BOLD_CANDIDATES = [
+  'malgunbd.ttf',
+  'nirmalab.ttf',
+  'tahomabd.ttf',
+  'arialbd.ttf',
+  'calibrib.ttf',
+  'dejavusans-bold.ttf',
+  'notosans-bold.ttf',
+]
+
+type FontFileEntry = {
+  name: string
+  path: string
 }
 
-function wrapText(text: string, font: PDFFont, size: number, maxWidth: number): string[] {
-  const safe = toWinAnsiSafe(text).trim()
+type LoadedFont = {
+  name: string
+  font: PDFFont
+  chars: Set<number>
+}
+
+type FontRun = {
+  font: PDFFont
+  text: string
+}
+
+const fontBytesCache = new Map<string, Uint8Array>()
+
+function systemFontDirs(): string[] {
+  const dirs: string[] = []
+  if (process.env.PDF_FONT_DIR) {
+    dirs.push(process.env.PDF_FONT_DIR)
+  }
+  const winDir = process.env.WINDIR || process.env.SystemRoot
+  if (winDir) {
+    dirs.push(join(winDir, 'Fonts'))
+  } else if (process.platform === 'win32') {
+    dirs.push('C:\\Windows\\Fonts')
+  }
+  dirs.push(
+    '/usr/share/fonts/truetype/dejavu',
+    '/usr/share/fonts/truetype/liberation',
+    '/usr/share/fonts/truetype/noto',
+    '/usr/share/fonts/truetype',
+    '/System/Library/Fonts/Supplemental',
+    '/System/Library/Fonts',
+  )
+  return dirs
+}
+
+function discoverFontFiles(): Map<string, FontFileEntry> {
+  const found = new Map<string, FontFileEntry>()
+  for (const dir of systemFontDirs()) {
+    if (!existsSync(dir)) continue
+    let entries: string[]
+    try {
+      entries = readdirSync(dir)
+    } catch {
+      continue
+    }
+    for (const file of entries) {
+      const lower = file.toLowerCase()
+      if (!lower.endsWith('.ttf') && !lower.endsWith('.otf')) continue
+      if (!found.has(lower)) {
+        found.set(lower, { name: file, path: join(dir, file) })
+      }
+    }
+  }
+  return found
+}
+
+function readFontBytes(filePath: string): Uint8Array {
+  const cached = fontBytesCache.get(filePath)
+  if (cached) return cached
+  const bytes = new Uint8Array(readFileSync(filePath))
+  fontBytesCache.set(filePath, bytes)
+  return bytes
+}
+
+export function normalizePdfText(text: string): string {
+  // Only strip invisible carrier characters and normalize curly quotes / exotic spaces.
+  // Never strip visible letters, accents, non-Latin scripts, or meaningful symbols.
+  return cleanUnicode(text).text
+}
+
+function collectFontChain(
+  doc: PDFDocument,
+  discovered: Map<string, FontFileEntry>,
+  primaryCandidates: string[],
+  fallbackCandidates: string[],
+) {
+  const loaded: LoadedFont[] = []
+  const triedPaths = new Set<string>()
+  const pendingFallbacks: FontFileEntry[] = []
+
+  const pushUnique = (entry: FontFileEntry | undefined) => {
+    if (!entry || triedPaths.has(entry.path)) return
+    triedPaths.add(entry.path)
+    pendingFallbacks.push(entry)
+  }
+
+  let primaryEntry: FontFileEntry | undefined
+  for (const name of primaryCandidates) {
+    const entry = discovered.get(name)
+    if (entry) {
+      primaryEntry = entry
+      break
+    }
+  }
+  for (const name of fallbackCandidates) {
+    pushUnique(discovered.get(name))
+  }
+
+  const embedEntry = async (entry: FontFileEntry): Promise<LoadedFont> => {
+    const bytes = readFontBytes(entry.path)
+    const font = await doc.embedFont(bytes, { subset: true })
+    return {
+      name: entry.name,
+      font,
+      chars: new Set(font.getCharacterSet()),
+    }
+  }
+
+  const init = async (fallbackStandard: StandardFonts): Promise<void> => {
+    if (primaryEntry) {
+      triedPaths.add(primaryEntry.path)
+      loaded.push(await embedEntry(primaryEntry))
+    } else {
+      const stdFont = await doc.embedFont(fallbackStandard)
+      loaded.push({
+        name: fallbackStandard,
+        font: stdFont,
+        chars: new Set(stdFont.getCharacterSet()),
+      })
+    }
+  }
+
+  const findFontForCodePoint = async (cp: number): Promise<LoadedFont | null> => {
+    for (const item of loaded) {
+      if (item.chars.has(cp)) return item
+    }
+    while (pendingFallbacks.length > 0) {
+      const next = pendingFallbacks.shift()!
+      try {
+        const embedded = await embedEntry(next)
+        loaded.push(embedded)
+        if (embedded.chars.has(cp)) return embedded
+      } catch {
+        // Skip unreadable or incompatible system font file and keep searching.
+      }
+    }
+    return null
+  }
+
+  const segment = async (text: string): Promise<FontRun[]> => {
+    const safe = normalizePdfText(text)
+    if (!safe) return []
+    const runs: FontRun[] = []
+    const missing = new Map<string, number>()
+
+    for (const ch of safe) {
+      const cp = ch.codePointAt(0) ?? 0
+      const resolved = await findFontForCodePoint(cp)
+      if (!resolved) {
+        missing.set(ch, cp)
+        continue
+      }
+      const prev = runs[runs.length - 1]
+      if (prev && prev.font === resolved.font) {
+        prev.text += ch
+      } else {
+        runs.push({ font: resolved.font, text: ch })
+      }
+    }
+
+    if (missing.size > 0) {
+      const details = [...missing.entries()]
+        .map(([ch, cp]) => `"${ch}" (U+${cp.toString(16).toUpperCase().padStart(4, '0')})`)
+        .join(', ')
+      throw new Error(
+        `PDF rendering failed: unsupported Unicode glyph(s) with no matching installed font: ${details}`,
+      )
+    }
+
+    return runs
+  }
+
+  const measureRuns = (runs: FontRun[], size: number): number =>
+    runs.reduce((total, run) => total + run.font.widthOfTextAtSize(run.text, size), 0)
+
+  const measureText = async (text: string, size: number): Promise<number> => {
+    const runs = await segment(text)
+    return measureRuns(runs, size)
+  }
+
+  return { init, segment, measureRuns, measureText }
+}
+
+async function wrapText(
+  text: string,
+  chain: ReturnType<typeof collectFontChain>,
+  size: number,
+  maxWidth: number,
+): Promise<FontRun[][]> {
+  const safe = normalizePdfText(text).trim()
   if (!safe) return []
+  // Validate glyphs across the entire block upfront so errors report every missing glyph once.
+  await chain.segment(safe)
+
   const words = safe.split(/\s+/)
   const lines: string[] = []
   let current = ''
 
   for (const word of words) {
     const candidate = current ? `${current} ${word}` : word
-    if (font.widthOfTextAtSize(candidate, size) <= maxWidth) {
+    if ((await chain.measureText(candidate, size)) <= maxWidth) {
       current = candidate
     } else {
       if (current) lines.push(current)
-      // If a single long token exceeds maxWidth, hard-break it cleanly.
-      if (font.widthOfTextAtSize(word, size) > maxWidth) {
+      if ((await chain.measureText(word, size)) > maxWidth) {
         let slice = ''
         for (const ch of word) {
-          if (font.widthOfTextAtSize(slice + ch, size) <= maxWidth) {
+          if ((await chain.measureText(slice + ch, size)) <= maxWidth) {
             slice += ch
           } else {
             if (slice) lines.push(slice)
@@ -52,7 +276,22 @@ function wrapText(text: string, font: PDFFont, size: number, maxWidth: number): 
     }
   }
   if (current) lines.push(current)
-  return lines
+  return Promise.all(lines.map(line => chain.segment(line)))
+}
+
+function drawRuns(
+  page: PDFPage,
+  runs: FontRun[],
+  x: number,
+  y: number,
+  size: number,
+  color: ReturnType<typeof rgb>,
+): void {
+  let cursorX = x
+  for (const run of runs) {
+    page.drawText(run.text, { x: cursorX, y, size, font: run.font, color })
+    cursorX += run.font.widthOfTextAtSize(run.text, size)
+  }
 }
 
 async function renderLinesToPdf(
@@ -66,8 +305,13 @@ async function renderLinesToPdf(
   >,
 ): Promise<Uint8Array> {
   const doc = await PDFDocument.create()
-  const regular = await doc.embedFont(StandardFonts.Helvetica)
-  const bold = await doc.embedFont(StandardFonts.HelveticaBold)
+  doc.registerFontkit(fontkit)
+
+  const discovered = discoverFontFiles()
+  const regular = collectFontChain(doc, discovered, REGULAR_FONT_CANDIDATES, FALLBACK_REGULAR_CANDIDATES)
+  const bold = collectFontChain(doc, discovered, BOLD_FONT_CANDIDATES, FALLBACK_BOLD_CANDIDATES)
+  await regular.init(StandardFonts.Helvetica)
+  await bold.init(StandardFonts.HelveticaBold)
   const ink = rgb(0.1, 0.1, 0.1)
 
   let page = doc.addPage([PAGE_WIDTH, PAGE_HEIGHT])
@@ -89,10 +333,10 @@ async function renderLinesToPdf(
     if (block.kind === 'title') {
       const size = 16
       const lineHeight = 20
-      const lines = wrapText(block.text, bold, size, CONTENT_WIDTH)
-      for (const line of lines) {
+      const lines = await wrapText(block.text, bold, size, CONTENT_WIDTH)
+      for (const runs of lines) {
         ensureSpace(lineHeight)
-        page.drawText(line, { x: MARGIN, y: y - size, size, font: bold, color: ink })
+        drawRuns(page, runs, MARGIN, y - size, size, ink)
         y -= lineHeight
       }
       y -= 4
@@ -102,10 +346,10 @@ async function renderLinesToPdf(
     if (block.kind === 'contact') {
       const size = 10
       const lineHeight = 13.5
-      const lines = wrapText(block.text, regular, size, CONTENT_WIDTH)
-      for (const line of lines) {
+      const lines = await wrapText(block.text, regular, size, CONTENT_WIDTH)
+      for (const runs of lines) {
         ensureSpace(lineHeight)
-        page.drawText(line, { x: MARGIN, y: y - size, size, font: regular, color: ink })
+        drawRuns(page, runs, MARGIN, y - size, size, ink)
         y -= lineHeight
       }
       continue
@@ -114,11 +358,10 @@ async function renderLinesToPdf(
     if (block.kind === 'heading') {
       const size = 12
       const lineHeight = 16
-      // Keep heading with at least two body lines to avoid orphan headings.
       ensureSpace(lineHeight + 28)
       y -= 8
-      const safe = toWinAnsiSafe(block.text).toUpperCase()
-      page.drawText(safe, { x: MARGIN, y: y - size, size, font: bold, color: ink })
+      const runs = await bold.segment(block.text.toUpperCase())
+      drawRuns(page, runs, MARGIN, y - size, size, ink)
       y -= lineHeight - 2
       page.drawLine({
         start: { x: MARGIN, y },
@@ -134,26 +377,26 @@ async function renderLinesToPdf(
       const size = 10.5
       const lineHeight = 14
       const indent = 12
-      const lines = wrapText(block.text, regular, size, CONTENT_WIDTH - indent)
+      const bulletRuns = await bold.segment('-')
+      const lines = await wrapText(block.text, regular, size, CONTENT_WIDTH - indent)
       for (let i = 0; i < lines.length; i++) {
         ensureSpace(lineHeight)
         if (i === 0) {
-          page.drawText('-', { x: MARGIN, y: y - size, size, font: bold, color: ink })
+          drawRuns(page, bulletRuns, MARGIN, y - size, size, ink)
         }
-        page.drawText(lines[i], { x: MARGIN + indent, y: y - size, size, font: regular, color: ink })
+        drawRuns(page, lines[i], MARGIN + indent, y - size, size, ink)
         y -= lineHeight
       }
       y -= 2
       continue
     }
 
-    // body
     const size = 10.5
     const lineHeight = 14.5
-    const lines = wrapText(block.text, regular, size, CONTENT_WIDTH)
-    for (const line of lines) {
+    const lines = await wrapText(block.text, regular, size, CONTENT_WIDTH)
+    for (const runs of lines) {
       ensureSpace(lineHeight)
-      page.drawText(line, { x: MARGIN, y: y - size, size, font: regular, color: ink })
+      drawRuns(page, runs, MARGIN, y - size, size, ink)
       y -= lineHeight
     }
     y -= 4
@@ -277,7 +520,7 @@ export async function verifyPdfExtractionOrder(
   let outOfOrder = false
 
   for (const marker of expectedOrderMarkers) {
-    const normMarker = toWinAnsiSafe(marker).toLowerCase().replace(/\s+/g, ' ').trim()
+    const normMarker = normalizePdfText(marker).toLowerCase().replace(/\s+/g, ' ').trim()
     if (!normMarker) continue
     const idx = normalized.indexOf(normMarker)
     if (idx === -1) {

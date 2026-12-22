@@ -46,7 +46,7 @@ function tokenizeContent(text: string): string[] {
     'opening', 'focuses', 'matches', 'verified', 'connects', 'directly',
     'already', 'shipped', 'includes', 'posting', 'covers', 'overlap', 'notes',
   ])
-  return (text.toLowerCase().match(/[a-z0-9+#./-]+/g) ?? [])
+  return (text.toLowerCase().match(/[\p{L}\p{N}+#./-]+/gu) ?? [])
     .map(w => w.replace(/^[./-]+|[./-]+$/g, ''))
     .filter(w => w.length >= 2 && !stop.has(w))
 }

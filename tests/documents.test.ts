@@ -255,8 +255,9 @@ test('draft generates tailored materials for two jobs, honors optional/required 
       coverRequired: true,
     }
 
-    // Settings: cover=false, cv=false -> backend gets concise resume PDF+DOCX, NO cover letter.
-    put(db, 'config', 'settings', { ...defaults, cover: false, cv: false, label: 'batch-a' } satisfies Settings)
+    // Settings: cover=false, cv=false, label=<private gmail label> -> backend gets concise resume PDF+DOCX, NO cover letter, and label must never leak.
+    const privateLabel = 'PrivateGmailLabel-XYZ-99'
+    put(db, 'config', 'settings', { ...defaults, cover: false, cv: false, label: privateLabel } satisfies Settings)
     const offlineModel: Model = async () => null
     const pktA1 = await draft(db, backendJob, offlineModel)
 
@@ -264,6 +265,9 @@ test('draft generates tailored materials for two jobs, honors optional/required 
     assert.equal(pktA1.files.length, 2)
     assert.ok(pktA1.files.every(f => f.name.startsWith('Resume_')))
     assert.ok(pktA1.files.every(f => f.url.startsWith(`/api/files/${encodeURIComponent(pktA1.id)}/`)))
+    assert.ok(!pktA1.text.includes(privateLabel), 'Private Gmail settings.label must not appear in packet.text')
+    assert.ok(!pktA1.warnings.join('\n').includes(privateLabel), 'Private Gmail settings.label must not appear in warnings')
+    assert.ok(!pktA1.files.some(f => f.name.includes(privateLabel) || f.url.includes(privateLabel)), 'Private Gmail settings.label must not appear in filenames')
     assert.ok(!pktA1.factIds.includes('e3')) // unverified excluded
     assert.ok(!pktA1.factIds.includes('e4')) // conflicted excluded
     assert.ok(!pktA1.text.includes('Unverified note'))
@@ -297,12 +301,14 @@ test('draft generates tailored materials for two jobs, honors optional/required 
     assert.equal(pdfCheckA.ok, true, `PDF check failed: ${JSON.stringify(pdfCheckA)}`)
     const extractedPdfA = await extractPdfText(pdfBytesA)
     assert.match(extractedPdfA, /analytics pipeline/i)
+    assert.ok(!extractedPdfA.includes(privateLabel), 'Private Gmail settings.label must not appear in exported PDF')
 
     const docxResA = download(db, pktA1.id, docxFileA.name)
     assert.equal(docxResA.status, 200)
     const docxTextA = await extractDocxText(new Uint8Array(await docxResA.arrayBuffer()))
     assert.match(docxTextA, /PROFESSIONAL EXPERIENCE/)
     assert.match(docxTextA, /analytics pipeline/i)
+    assert.ok(!docxTextA.includes(privateLabel), 'Private Gmail settings.label must not appear in exported DOCX')
 
     // Settings: cover=false, cv=true -> frontend has coverRequired=true so BOTH CV and cover letter are generated!
     // Also job title contains "Kubernetes" which is NOT in verified facts — must NOT fail or fabricate Kubernetes claim.
@@ -465,4 +471,70 @@ test('post-edit claim validator rejects invented facts, numbers, years, and keyw
   assert.ok(result.rejected.some(r => /no verified, non-conflicted fact IDs/i.test(r.reason)))
   assert.ok(result.rejected.some(r => /content tokens/i.test(r.reason)))
   assert.deepEqual(result.usedFactIds, ['f1'])
+})
+
+test('PDF preserves accented Latin and non-Latin scripts via fontkit and fails explicitly on unsupported glyphs', async () => {
+  const { db } = setupTempEnv()
+  try {
+    const privateLabel = 'Jobs-Inbox-Secret-42'
+    put(db, 'config', 'settings', { ...defaults, cover: true, cv: false, label: privateLabel } satisfies Settings)
+
+    saveProfile(db, {
+      files: [],
+      answers: {},
+      facts: [
+        { id: 'c1', text: 'José Núñez | jose.nunez@example.org | (555) 010-5555', source: 'profile', verified: true },
+        { id: 'e1', text: 'Built TypeScript localization tools in Łódź with résumé validation support.', source: 'resume.pdf', verified: true },
+        { id: 'e2', text: 'Collaborated with Ольга Соколова on SQL pipeline checks.', source: 'resume.pdf', verified: true },
+        { id: 'e3', text: 'Tracked Σ and α quality metrics across Python jobs.', source: 'resume.pdf', verified: true },
+        { id: 'e4', text: 'Prepared Seoul documentation with 김민수 (서울).', source: 'resume.pdf', verified: true },
+      ],
+    })
+
+    const job: Job = {
+      id: 'job-unicode',
+      title: 'Software Engineer',
+      company: 'Global Synth',
+      url: 'https://example.org/jobs/unicode',
+      source: 'fixture',
+      location: 'Remote',
+      description: 'TypeScript, SQL, and Python.',
+    }
+
+    const pkt = await draft(db, job, async () => null)
+    assert.ok(!pkt.text.includes(privateLabel))
+
+    const resumePdf = pkt.files.find(f => f.name.startsWith('Resume_') && f.name.endsWith('.pdf'))!
+    const coverPdf = pkt.files.find(f => f.name.startsWith('CoverLetter_') && f.name.endsWith('.pdf'))!
+    const resumeDocx = pkt.files.find(f => f.name.startsWith('Resume_') && f.name.endsWith('.docx'))!
+
+    const pdfText = await extractPdfText(new Uint8Array(await download(db, pkt.id, resumePdf.name).arrayBuffer()))
+    const coverPdfText = await extractPdfText(new Uint8Array(await download(db, pkt.id, coverPdf.name).arrayBuffer()))
+    const docxText = await extractDocxText(new Uint8Array(await download(db, pkt.id, resumeDocx.name).arrayBuffer()))
+
+    for (const expected of ['José Núñez', 'Łódź', 'résumé', 'Ольга Соколова', 'Σ', 'α', '김민수', '서울']) {
+      assert.ok(pdfText.includes(expected), `Expected PDF to preserve "${expected}", got:\n${pdfText}`)
+      assert.ok(docxText.includes(expected), `Expected DOCX to preserve "${expected}"`)
+    }
+    assert.ok(coverPdfText.includes('José Núñez'), `Expected cover letter PDF to preserve "José Núñez"`)
+    assert.ok(!pdfText.includes(privateLabel))
+    assert.ok(!coverPdfText.includes(privateLabel))
+    assert.ok(!docxText.includes(privateLabel))
+
+    // Unsupported glyph (Gothic letter U+10348) must fail explicitly rather than silently corrupting claims.
+    saveProfile(db, {
+      files: [],
+      answers: {},
+      facts: [
+        { id: 'c1', text: 'Alex Sample | alex@example.org', source: 'profile', verified: true },
+        { id: 'bad1', text: 'Worked on synthetic glyph 𐍈 verification.', source: 'resume.pdf', verified: true },
+      ],
+    })
+    await assert.rejects(
+      () => draft(db, job, async () => null),
+      /unsupported Unicode glyph.*U\+10348/i,
+    )
+  } finally {
+    db.close()
+  }
 })
