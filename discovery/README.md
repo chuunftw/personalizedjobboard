@@ -56,6 +56,7 @@ Feed fetches enforce:
 
 - **Term vs. posting date**: `term` (e.g., `Summer 2027`) is extracted only from explicit season+year wording in the job title, location, or description — never derived from `posted`. `maxDays` checks `posted` only.
 - **Pay, currency, and period**: Bare `$` in clearly non-US locations is left unknown unless `USD` is explicit. Ranges (e.g., `$30 - $40/hr`) use the conservative lower bound (`30`). `"up to $X"` is not treated as guaranteed minimum pay. Cross-currency (e.g., `CAD` vs `USD`) and cross-period (e.g., `year` vs `hour`) postings are always excluded when `currency` or `period` is set.
+- **Exclusive vs. inclusive pay bounds (`Filters.exclusivePay`)**: Queries using `"over"`, `"above"`, `"more than"`, `"greater than"`, `"exceeding"`, or `>` set `exclusivePay: true` (excludes exact `minPay`, e.g., `over $35/hour` excludes `35` and allows `35.01+`). Queries using `"at least"`, `"minimum"`, `"min"`, `"no less than"`, `>=`, `+`, or `"or more"` set `exclusivePay: false` (includes exact `minPay`). `exclusivePay` is parsed strictly in code, never accepted from model output, and preserved across search/background/eligibility via `Filters.exclusivePay` and `evaluateJob`. `strict` controls unknown-field handling only and is orthogonal to `exclusivePay`.
 - **Unknown policy (`strict` vs `allowUnknown`)**:
   - Explicit `strict: true` (or strict wording in the query when `interpret: true`, such as `"strictly"`, `"must pay"`, `"only jobs with listed pay/term"`) always excludes unknowns and overrides `allowUnknown: true` from preferences (with a clarification).
   - Otherwise, if `allowUnknown` is explicitly `true`, jobs missing a constrained field are included with an explicit disclosure reason.
@@ -64,7 +65,7 @@ Feed fetches enforce:
   - Conflicting known values (e.g., wrong currency, wrong period, pay below `minPay`, wrong term, remote restricted to another region, blocked term, closed job) are always excluded regardless of `allowUnknown`.
 - **Remote regional eligibility**: When `region` is set (e.g., `US`, `CA`, `UK`, `EU`, `EMEA`, `NA`, `GLOBAL`), remote postings explicitly restricted to another region are rejected; bare `"Remote"` postings without region details are treated as unknown.
 - **Remote OR location**: Queries worded like `"remote or New York"` match either eligible remote roles OR roles in the listed location. Queries without `"remote or ..."` apply standard AND semantics.
-- **Clarifications**: Surfaces ambiguities such as `"over $30"` parsed as inclusive `minPay: 30`, missing currency/period, missing term year, unspecified remote region, and counts of jobs excluded due to unknown fields.
+- **Clarifications**: Surfaces ambiguities such as missing currency/period, missing term year, unspecified remote region, and counts of jobs excluded due to unknown fields.
 
 ## Deduplication
 
