@@ -4,7 +4,7 @@ import {mkdtempSync,rmSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {openStore,put,get,settings,type DB} from '../core/store'
-import {defaults,type Application,type Job,type Packet} from '../core/types'
+import {defaults,type Alert,type Application,type Job,type Packet} from '../core/types'
 import {
  enqueue,
  tick,
@@ -379,5 +379,137 @@ test('manual and correct manage stage and outcome separately',()=>{
   const reopened=correct(db,job.id,'interview',{now:'2026-12-13T10:00:00.000Z'})
   assert.equal(reopened.status,'interview')
   assert.equal(reopened.outcome,undefined)
+ }finally{cleanup()}
+})
+
+test('failed draft for one job does not prevent next eligible job from being drafted and applied',async()=>{
+ const {db,cleanup}=makeTempDb()
+ try{
+  put(db,'config','settings',{...defaults,autoApply:true,dailyCap:5})
+  const badJob=makeJob({id:'job-bad-draft',company:'Bad Draft Co'})
+  const goodJob=makeJob({id:'job-good-draft',company:'Good Draft Co'})
+
+  const res=await tick(db,noopHooks({
+   scan:async()=>[badJob,goodJob],
+   eligible:async()=>true,
+   draft:async(job)=>{
+    if(job.id==='job-bad-draft') throw new Error('synthetic draft failure')
+    return makePacket(job.id,{text:'Ready packet for Good Draft Co'})
+   },
+  }),{now:()=>new Date('2026-12-20T10:00:00.000Z')})
+
+  assert.equal(res.scanned,true)
+  assert.equal(res.discoveredJobs,2)
+  assert.equal(res.skippedDrafts,1)
+  assert.equal(res.enqueuedJobs,1)
+  assert.equal(res.succeeded,1)
+
+  const st=state(db)
+  assert.equal(st.applications.length,1)
+  assert.equal(st.applications[0].id,'job-good-draft')
+  assert.equal(st.applications[0].status,'applied')
+  assert.ok(st.attention.some(a=>a.action==='draft_failed'))
+ }finally{cleanup()}
+})
+
+test('retry after missing answers refreshes packet via hooks.draft instead of sending old unanswered packet',async()=>{
+ const {db,cleanup}=makeTempDb()
+ try{
+  const job=makeJob({id:'job-ans-retry',questions:['Work authorization?']})
+  const oldPacket=makePacket(job.id,{text:'Old unanswered packet',answers:{}})
+  enqueue(db,job,oldPacket,{now:'2026-12-20T09:00:00.000Z'})
+
+  const submittedPackets:Packet[]=[]
+  const spyConnector:Connector={
+   id:'spy-packet',
+   supports:()=>true,
+   submit:async(req)=>{
+    submittedPackets.push(req.packet)
+    return {ok:true,receipt:'updated-receipt',confirmedAt:'2026-12-20T10:05:00.000Z'}
+   },
+  }
+
+  // First tick parks job in needs_answers.
+  const r1=await tick(db,noopHooks(),{connector:spyConnector,now:()=>new Date('2026-12-20T10:00:00.000Z')})
+  assert.equal(r1.skippedAnswers,1)
+  assert.equal(submittedPackets.length,0)
+  const att=state(db).attention.find(a=>a.action==='needs_answers'&&a.applicationId===job.id)
+  assert.ok(att)
+
+  // User provides updated answers and triggers retry.
+  resolve(db,att.id,'retry',{now:'2026-12-20T10:02:00.000Z'})
+  const updatedPacket=makePacket(job.id,{
+   id:'pkt-job-ans-retry-v2',
+   text:'Updated answered packet',
+   answers:{'Work authorization?':'Authorized to work'},
+  })
+  let draftCalls=0
+  const r2=await tick(db,noopHooks({
+   draft:async()=>{draftCalls++;return updatedPacket},
+  }),{connector:spyConnector,now:()=>new Date('2026-12-20T10:05:00.000Z')})
+
+  assert.equal(draftCalls,1)
+  assert.equal(r2.succeeded,1)
+  assert.equal(submittedPackets.length,1)
+  assert.equal(submittedPackets[0].id,'pkt-job-ans-retry-v2')
+  assert.equal(submittedPackets[0].answers['Work authorization?'],'Authorized to work')
+  assert.equal(state(db).applications[0].packet?.id,'pkt-job-ans-retry-v2')
+  assert.equal(state(db).applications[0].status,'applied')
+ }finally{cleanup()}
+})
+
+test('Gmail sync uses independent lease/schedule, forwards job-alert leads once, calls scan([]), and outage never stops discovery',async()=>{
+ const {db,cleanup}=makeTempDb()
+ try{
+  const jobLead1:Alert={
+   id:'lead-1',
+   from:'jobalerts-noreply@linkedin.com',
+   subject:'12 new Software Engineer jobs in New York',
+   body:'New jobs matching your search. One role mentions a coding challenge. View all jobs on LinkedIn.',
+   date:'2026-12-20T09:30:00.000Z',
+  }
+  const receivedByAlerts:Alert[][]=[],receivedByScan:Alert[][]=[]
+  const hooks=noopHooks({
+   alerts:async(leads)=>{receivedByAlerts.push(leads)},
+   scan:async(alerts)=>{receivedByScan.push(alerts);return [makeJob({id:'disc-1'})]},
+  })
+
+  // Hold discovery scan lease so scan is blocked, yet Gmail still syncs and forwards the lead once.
+  state(db)
+  db.prepare(`INSERT OR REPLACE INTO worker_meta(key,value) VALUES('scanning','1'),('scan_lease_expires_at','2026-12-20T10:10:00.000Z')`).run()
+  const r1=await tick(db,hooks,{alerts:[jobLead1],now:()=>new Date('2026-12-20T10:00:00.000Z')})
+  assert.equal(r1.scanned,false)
+  assert.equal(r1.leadAlertsForwarded,1)
+  assert.equal(receivedByAlerts.length,1)
+  assert.equal(receivedByAlerts[0][0].id,'lead-1')
+  assert.equal(state(db).attention.length,0,'pure job ad must not create attention items')
+
+  // Same job-alert lead on next tick is deduplicated and NOT forwarded again.
+  // Release scan lease and simulate Gmail outage: discovery MUST still run with scan([]).
+  db.prepare(`DELETE FROM worker_meta WHERE key IN ('scanning','scan_lease_expires_at')`).run()
+  const failingClient={
+   fetchAlerts:async()=>{throw new Error('Gmail HTTP 503 outage')},
+  }
+  const r2=await tick(db,hooks,{gmailClient:failingClient,now:()=>new Date('2026-12-20T10:01:00.000Z')})
+  assert.equal(r2.scanned,true)
+  assert.equal(r2.discoveredJobs,1)
+  assert.deepEqual(receivedByScan,[[]],'scan must always be invoked with []')
+  assert.match(state(db).gmail.lastError||'',/503 outage/)
+
+  // Re-sending the exact same job lead does not invoke hooks.alerts a second time.
+  const r3=await tick(db,hooks,{alerts:[jobLead1],now:()=>new Date('2026-12-20T10:02:00.000Z')})
+  assert.equal(r3.leadAlertsForwarded,0)
+  assert.equal(receivedByAlerts.length,1)
+
+  // Verify raw job-ad body was never persisted to SQLite.
+  for(const tbl of ['records','worker_alert_dedup','worker_attention_meta','worker_app_meta','gmail_auth']){
+   const dump=JSON.stringify(db.prepare(`SELECT * FROM ${tbl}`).all())
+   assert.ok(!dump.includes('View all jobs on LinkedIn'),`Raw job ad leaked in ${tbl}`)
+  }
+
+  // Simulate expired Gmail lease recovery without affecting scan lock.
+  db.prepare(`INSERT OR REPLACE INTO worker_meta(key,value) VALUES('gmail_syncing','1'),('gmail_sync_lease_expires_at','2026-12-20T09:59:00.000Z')`).run()
+  const r4=await tick(db,hooks,{now:()=>new Date('2026-12-20T10:05:00.000Z')})
+  assert.equal(r4.recovered,1)
  }finally{cleanup()}
 })

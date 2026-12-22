@@ -69,6 +69,7 @@ export type TickResult={
  paused:boolean
  scanned:boolean
  syncedAlerts:number
+ leadAlertsForwarded:number
  discoveredJobs:number
  enqueuedJobs:number
  attempted:number
@@ -80,6 +81,7 @@ export type TickResult={
  skippedQuota:number
  skippedIneligible:number
  skippedAnswers:number
+ skippedDrafts:number
 }
 
 type AttemptRow={
@@ -186,6 +188,7 @@ export function enqueue(db:DB,job:Job,packet:Packet,opts?:{now?:string}):Applica
     events:[...existing.events,{at:nowIso,text:'Re-enqueued with updated packet'}],
    }
    put(db,'applications',job.id,updated)
+   delMeta(db,`redraft:${job.id}`)
    recordAppIdentifiers(db,updated)
    return updated
   }
@@ -247,6 +250,9 @@ export function correct(db:DB,id:string,status:string,opts?:{now?:string}):Appli
     WHERE job_id=? AND status='uncertain'
    `).run(nowIso,app.job.id)
   }else if(normalized==='queued'){
+   if(app.status==='needs_answers'){
+    setMeta(db,`redraft:${app.id}`,'1')
+   }
    db.prepare(`
     UPDATE worker_attempts
     SET status='failed_transient', next_retry_at=?, updated_at=?
@@ -366,6 +372,7 @@ export function resolve(
     app.updated=nowIso
     app.events=[...app.events,{at:nowIso,text:'Re-queued after answers update'}]
     put(db,'applications',app.id,app)
+    setMeta(db,`redraft:${app.id}`,'1')
     updatedApp=app
    }
   }
@@ -375,10 +382,16 @@ export function resolve(
  })
 }
 
-export async function sync(
+type SyncInternalResult={
+ alerts:Alert[]
+ leads:Alert[]
+ ok:boolean
+}
+
+async function syncInternal(
  db:DB,
  opts?:{client?:GmailClient;alerts?:Alert[];now?:string|(()=>Date);env?:NodeJS.ProcessEnv;fetchImpl?:typeof fetch},
-):Promise<Alert[]>{
+):Promise<SyncInternalResult>{
  ensureWorkerSchema(db)
  const s=settings(db)
  const env=opts?.env??process.env
@@ -402,7 +415,7 @@ export async function sync(
   }else{
    const oauthClient=createOAuthGmailClient(db,{fetchImpl:opts?.fetchImpl,now:nowFn,env})
    if(!oauthClient){
-    return []
+    return {alerts:[],leads:[],ok:true}
    }
    const st=gmailStatus(db,env)
    incoming=await oauthClient.fetchAlerts({
@@ -414,11 +427,19 @@ export async function sync(
 
   const processed=processAlerts(db,incoming,nowIso)
   recordGmailSyncResult(db,{lastSync:nowIso,nextSync,lastError:undefined})
-  return processed.processedAlerts
+  return {alerts:processed.processedAlerts,leads:processed.leadAlerts,ok:true}
  }catch(error){
   recordGmailSyncResult(db,{nextSync,lastError:sanitizeErrorMessage(error)})
-  return []
+  return {alerts:[],leads:[],ok:false}
  }
+}
+
+export async function sync(
+ db:DB,
+ opts?:{client?:GmailClient;alerts?:Alert[];now?:string|(()=>Date);env?:NodeJS.ProcessEnv;fetchImpl?:typeof fetch},
+):Promise<Alert[]>{
+ const res=await syncInternal(db,opts)
+ return res.alerts
 }
 
 export function disconnect(db:DB,env:NodeJS.ProcessEnv=process.env):GmailStatus{
@@ -455,6 +476,16 @@ function recoverStaleLeases(db:DB,nowIso:string):number{
    setMeta(db,'scanning','0')
    delMeta(db,'scan_owner')
    delMeta(db,'scan_lease_expires_at')
+   recovered++
+  }
+
+  // 1b. Recover expired Gmail sync lock (independent from discovery scan lease)
+  const gmailFlag=getMeta(db,'gmail_syncing')
+  const gmailLeaseExp=getMeta(db,'gmail_sync_lease_expires_at')
+  if(gmailFlag==='1'&&gmailLeaseExp&&gmailLeaseExp<nowIso){
+   setMeta(db,'gmail_syncing','0')
+   delMeta(db,'gmail_sync_owner')
+   delMeta(db,'gmail_sync_lease_expires_at')
    recovered++
   }
 
@@ -501,6 +532,32 @@ function recoverStaleLeases(db:DB,nowIso:string):number{
    recovered++
   }
   return recovered
+ })
+}
+
+function tryAcquireGmailSyncLease(db:DB,ownerId:string,nowIso:string,leaseMs:number,forceDue:boolean,env:NodeJS.ProcessEnv):boolean{
+ return withImmediateTx(db,()=>{
+  const s=settings(db)
+  if(s.paused) return false
+  const gStatus=gmailStatus(db,env)
+  const due=forceDue||(gStatus.connected&&(!gStatus.nextSync||gStatus.nextSync<=nowIso))
+  if(!due) return false
+  const syncing=getMeta(db,'gmail_syncing')==='1'
+  const exp=getMeta(db,'gmail_sync_lease_expires_at')
+  if(syncing&&(!exp||exp>=nowIso)) return false
+  setMeta(db,'gmail_syncing','1')
+  setMeta(db,'gmail_sync_owner',ownerId)
+  setMeta(db,'gmail_sync_lease_expires_at',new Date(new Date(nowIso).getTime()+leaseMs).toISOString())
+  return true
+ })
+}
+
+function releaseGmailSyncLease(db:DB,ownerId:string):void{
+ withImmediateTx(db,()=>{
+  if(getMeta(db,'gmail_sync_owner')!==ownerId) return
+  setMeta(db,'gmail_syncing','0')
+  delMeta(db,'gmail_sync_owner')
+  delMeta(db,'gmail_sync_lease_expires_at')
  })
 }
 
@@ -791,6 +848,7 @@ export async function tick(
   paused:false,
   scanned:false,
   syncedAlerts:0,
+  leadAlertsForwarded:0,
   discoveredJobs:0,
   enqueuedJobs:0,
   attempted:0,
@@ -802,6 +860,7 @@ export async function tick(
   skippedQuota:0,
   skippedIneligible:0,
   skippedAnswers:0,
+  skippedDrafts:0,
  }
 
  // Always recover stale leases so paused/restarted state stays clean.
@@ -813,49 +872,78 @@ export async function tick(
   return summary
  }
 
- // 1. Periodic Gmail alert sync + discovery scan
- if(tryAcquireScanLease(db,ownerId,nowIso,leaseMs)){
+ // 1. Periodic Gmail alert sync on its own independent schedule/lease.
+ //    Job-alert leads are forwarded once to hooks.alerts; Gmail outages never block discovery.
+ const forceGmailSync=Boolean(opts.alerts)||Boolean(opts.gmailClient)
+ if(tryAcquireGmailSyncLease(db,ownerId,nowIso,leaseMs,forceGmailSync,env)){
+  try{
+   const synced=await syncInternal(db,{client:opts.gmailClient,alerts:opts.alerts,now:nowFn,env})
+   summary.syncedAlerts=synced.alerts.length
+   if(synced.leads.length>0&&!settings(db).paused){
+    await hooks.alerts(synced.leads)
+    summary.leadAlertsForwarded=synced.leads.length
+   }
+  }catch(error){
+   const cur=nowFn()
+   const retryMs=Math.max(5,settings(db).intervalMinutes||60)*60_000
+   recordGmailSyncResult(db,{nextSync:new Date(cur.getTime()+retryMs).toISOString(),lastError:sanitizeErrorMessage(error)})
+  }finally{
+   releaseGmailSyncLease(db,ownerId)
+  }
+ }
+
+ // 2. Independent discovery scan on its own schedule/lease (always called with []).
+ if(!settings(db).paused&&tryAcquireScanLease(db,ownerId,nowFn().toISOString(),leaseMs)){
   const intervalMs=Math.max(1,initialSettings.intervalMinutes||60)*60_000
-  let nextScanIso=new Date(now.getTime()+intervalMs).toISOString()
+  let nextScanIso=new Date(nowFn().getTime()+intervalMs).toISOString()
   let scanSucceeded=false
   try{
-   const gStatus=gmailStatus(db,env)
-   const syncDue=Boolean(opts.alerts)||Boolean(opts.gmailClient)||(gStatus.connected&&(!gStatus.nextSync||gStatus.nextSync<=nowIso))
-   let newAlerts:Alert[]=[]
-   if(syncDue){
-    newAlerts=await sync(db,{client:opts.gmailClient,alerts:opts.alerts,now:nowFn,env})
-    summary.syncedAlerts=newAlerts.length
-    if(newAlerts.length>0){
-     await hooks.alerts(newAlerts)
-    }
-   }
+   const jobs=await hooks.scan([])
+   summary.scanned=true
+   summary.discoveredJobs=jobs.length
+   scanSucceeded=true
 
-   if(!settings(db).paused){
-    const jobs=await hooks.scan(newAlerts)
-    summary.scanned=true
-    summary.discoveredJobs=jobs.length
-    scanSucceeded=true
-
-    // Auto-apply enqueue for newly discovered eligible jobs
-    const postScanSettings=settings(db)
-    if(postScanSettings.autoApply&&!postScanSettings.paused){
-     for(const job of jobs){
-      if(settings(db).paused) break
-      if(job.closed||isBlockedCompany(job,postScanSettings.filters?.blocked)){
-       summary.skippedIneligible++
-       continue
-      }
-      const existing=get<Application|null>(db,'applications',job.id,null)
-      if(existing) continue
-      const ok=await hooks.eligible(job)
-      if(!ok){
-       summary.skippedIneligible++
-       continue
-      }
-      const packet=await hooks.draft(job)
-      enqueue(db,job,packet,{now:nowFn().toISOString()})
-      summary.enqueuedJobs++
+   // Auto-apply enqueue for newly discovered eligible jobs; a single draft/eligibility failure never blocks the rest.
+   const postScanSettings=settings(db)
+   if(postScanSettings.autoApply&&!postScanSettings.paused){
+    for(const job of jobs){
+     if(settings(db).paused) break
+     if(job.closed||isBlockedCompany(job,postScanSettings.filters?.blocked)){
+      summary.skippedIneligible++
+      continue
      }
+     const existing=get<Application|null>(db,'applications',job.id,null)
+     if(existing) continue
+     let ok=false
+     try{
+      ok=await hooks.eligible(job)
+     }catch{
+      summary.skippedIneligible++
+      continue
+     }
+     if(!ok){
+      summary.skippedIneligible++
+      continue
+     }
+     let packet:Packet
+     try{
+      packet=await hooks.draft(job)
+     }catch(error){
+      summary.skippedDrafts++
+      createAttention(db,{
+       kind:'draft_failed',
+       dedupKey:`draft_failed:${job.id}`,
+       title:`Draft failed · ${job.company}`,
+       detail:`Could not prepare packet for ${job.title}: ${sanitizeErrorMessage(error)}`,
+       action:'draft_failed',
+       url:job.url,
+       options:['dismiss'],
+       now:nowFn().toISOString(),
+      })
+      continue
+     }
+     enqueue(db,job,packet,{now:nowFn().toISOString()})
+     summary.enqueuedJobs++
     }
    }
   }catch(error){
@@ -866,7 +954,7 @@ export async function tick(
   }
  }
 
- // 2. Drain queued / retryable application attempts
+ // 3. Drain queued / retryable application attempts
  while(!settings(db).paused){
   const claim=claimNextAttempt(db,ownerId,nowFn(),leaseMs,maxAttempts)
   if(!claim) break
@@ -897,8 +985,41 @@ export async function tick(
    continue
   }
 
-  // Check required answers & cover letter
-  const packet=app.packet!
+  // Check required answers & cover letter; if retrying after needs_answers, refresh packet via hooks.draft first.
+  let packet=app.packet!
+  const redraftKey=`redraft:${app.id}`
+  if(getMeta(db,redraftKey)==='1'){
+   try{
+    const fresh=await hooks.draft(app.job)
+    packet=fresh
+    withImmediateTx(db,()=>{
+     const latestApp=get<Application|null>(db,'applications',app.id,null)
+     if(latestApp){
+      latestApp.packet=fresh
+      latestApp.updated=nowFn().toISOString()
+      put(db,'applications',app.id,latestApp)
+     }
+     delMeta(db,redraftKey)
+    })
+   }catch(error){
+    const curIso=nowFn().toISOString()
+    releaseClaimWithoutSend(db,attempt.id,app.id,'needs_answers','Could not refresh packet before retry',curIso)
+    createAttention(db,{
+     kind:'needs_answers',
+     dedupKey:`answers:${app.id}`,
+     title:`Packet refresh failed · ${app.job.company}`,
+     detail:`Could not rebuild packet for ${app.job.title}: ${sanitizeErrorMessage(error)}`,
+     action:'needs_answers',
+     applicationId:app.id,
+     url:app.job.url,
+     options:['retry','dismiss'],
+     now:curIso,
+    })
+    summary.skippedDrafts++
+    continue
+   }
+  }
+
   const missing=missingRequiredAnswers(app.job,packet,opts.profileAnswers)
   if(missing.length>0){
    const curIso=nowFn().toISOString()

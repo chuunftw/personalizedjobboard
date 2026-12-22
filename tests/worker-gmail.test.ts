@@ -128,23 +128,28 @@ test('Gmail OAuth enforces readonly scope, PKCE, single-use state, expected emai
  }finally{db.close()}
 })
 
-test('Gmail query bounds lookback to 1..90 days, applies label filter, and refreshes expired tokens',async()=>{
+test('Gmail query bounds lookback to 1..90 days, requires nonempty label, and refreshes expired tokens',async()=>{
  const nowMs=new Date('2026-12-20T12:00:00.000Z').getTime()
+ assert.throws(()=>buildGmailQuery('',5,nowMs),/nonempty configured label/)
+ assert.throws(()=>buildGmailQuery('   ',5,nowMs),/nonempty configured label/)
+ assert.throws(()=>buildGmailQuery('!!!',5,nowMs),/nonempty configured label/)
+
  const qLabeled=buildGmailQuery('Job Alerts/2026',5,nowMs)
  assert.match(qLabeled,/label:"Job Alerts\/2026"/)
  assert.match(qLabeled,new RegExp(`after:${Math.floor((nowMs-5*86_400_000)/1000)}`))
 
- const qClamped=buildGmailQuery('',365,nowMs)
+ const qClamped=buildGmailQuery('Careers',365,nowMs)
  assert.match(qClamped,new RegExp(`after:${Math.floor((nowMs-90*86_400_000)/1000)}`))
 
  const db=openStore(':memory:')
  const env=makeEnv()
  try{
-  put(db,'config','settings',{...defaults,label:'Careers',lookbackDays:10})
+  put(db,'config','settings',{...defaults,label:'',lookbackDays:10})
   const {url}=createAuthUrl(db,{env,now:()=>new Date('2026-12-20T10:00:00.000Z')})
   const stParam=new URL(url).searchParams.get('state')!
   let refreshed=false
   let sawQuery=''
+  let messageFetches=0
 
   const mockFetch:typeof fetch=async(input,init)=>{
    const u=String(input)
@@ -160,6 +165,7 @@ test('Gmail query bounds lookback to 1..90 days, applies label filter, and refre
     return jsonResponse({emailAddress:'candidate@example.org'})
    }
    if(u.includes('/messages?')){
+    messageFetches++
     sawQuery=new URL(u).searchParams.get('q')||''
     return jsonResponse({messages:[{id:'m1',threadId:'thread123'}]})
    }
@@ -183,11 +189,27 @@ test('Gmail query bounds lookback to 1..90 days, applies label filter, and refre
   }
 
   await handleCallback(db,{code:'ok',state:stParam},{env,fetchImpl:mockFetch,now:()=>new Date('2026-12-20T10:00:00.000Z')})
+
+  // Empty label MUST block real OAuth Gmail fetch (no token refresh, no mailbox-wide /messages call).
+  const blockedClient=createOAuthGmailClient(db,{env,fetchImpl:mockFetch})!
+  await assert.rejects(
+   blockedClient.fetchAlerts({label:'',lookbackDays:7}),
+   /nonempty configured label/,
+  )
+  const blockedSync=await sync(db,{env,fetchImpl:mockFetch,now:()=>new Date('2026-12-20T10:30:00.000Z')})
+  assert.equal(blockedSync.length,0)
+  assert.equal(refreshed,false)
+  assert.equal(messageFetches,0)
+  assert.match(state(db,{env}).gmail.lastError||'',/nonempty configured label/)
+
+  // Setting a nonempty label allows bounded OAuth sync and triggers refresh.
+  put(db,'config','settings',{...defaults,label:'Careers',lookbackDays:10})
   manual(db,makeJob('j-willow','Willow Labs','Software Engineer Intern'),'applied','2026-12-19T09:00:00.000Z')
 
   // Sync after initial 1s token expiry triggers refresh and bounded query.
   const alerts=await sync(db,{env,fetchImpl:mockFetch,now:()=>new Date('2026-12-20T11:00:00.000Z')})
   assert.equal(refreshed,true)
+  assert.equal(messageFetches,1)
   assert.match(sawQuery,/label:Careers/)
   assert.equal(alerts.length,1)
   assert.ok(createOAuthGmailClient(db,{env,fetchImpl:mockFetch}))
@@ -365,5 +387,30 @@ test('thread vs requisition disagreement is flagged ambiguous and older outcome 
   assert.equal(st.attention.some(a=>a.action==='resolve_conflict'),false)
   assert.equal(st.applications.find(a=>a.id===appA.id)?.status,'applied')
   assert.equal(st.applications.find(a=>a.id===appB.id)?.outcome,'rejected')
+ }finally{db.close()}
+})
+
+test('pure job advertisement alerts from LinkedIn and Indeed create zero attention items',async()=>{
+ const db=openStore(':memory:')
+ try{
+  const ads:Alert[]=[
+   {
+    id:'ad-li-1',
+    from:'jobalerts-noreply@linkedin.com',
+    subject:'Job alert: Backend Engineer — 5 new jobs',
+    body:'New jobs matching your search. View all jobs. Unsubscribe from job alerts.',
+    date:'2026-12-20T09:00:00.000Z',
+   },
+   {
+    id:'ad-in-1',
+    from:'alert@indeed.com',
+    subject:'10 new Software Intern jobs in Austin',
+    body:'See more jobs recommended for you. Includes a technical assessment.',
+    date:'2026-12-20T09:05:00.000Z',
+   },
+  ]
+  const res=await sync(db,{alerts:ads,now:'2026-12-20T12:00:00.000Z'})
+  assert.equal(res.length,0)
+  assert.equal(state(db).attention.length,0)
  }finally{db.close()}
 })

@@ -109,6 +109,10 @@ export function gmailConfig(env:NodeJS.ProcessEnv=process.env):GmailConfig{
 }
 
 export function buildGmailQuery(label:string,lookbackDays:number,nowMs:number,sinceIso?:string):string{
+ const cleanLabel=sanitizeLabel(label)
+ if(!cleanLabel){
+  throw new Error('Gmail sync requires a nonempty configured label; mailbox-wide sync is disabled')
+ }
  const boundedDays=clampLookbackDays(lookbackDays,7)
  const lookbackFloorMs=nowMs-boundedDays*86_400_000
  let afterMs=lookbackFloorMs
@@ -120,14 +124,10 @@ export function buildGmailQuery(label:string,lookbackDays:number,nowMs:number,si
   }
  }
  const afterEpoch=Math.floor(afterMs/1000)
- const cleanLabel=sanitizeLabel(label)
- const parts:string[]=[]
- if(cleanLabel){
-  parts.push(cleanLabel.includes(' ')?`label:"${cleanLabel}"`:`label:${cleanLabel}`)
- }else{
-  parts.push('(from:linkedin.com OR from:indeed.com OR subject:application OR subject:interview OR subject:assessment OR subject:offer)')
- }
- parts.push(`after:${afterEpoch}`)
+ const parts:string[]=[
+  cleanLabel.includes(' ')?`label:"${cleanLabel}"`:`label:${cleanLabel}`,
+  `after:${afterEpoch}`,
+ ]
  return parts.join(' ')
 }
 
@@ -440,8 +440,12 @@ export function createOAuthGmailClient(db:DB,deps:GmailFetchDeps={}):GmailClient
 
  return {
   async fetchAlerts({label,lookbackDays,since}):Promise<Alert[]>{
+   const cleanLabel=sanitizeLabel(label)
+   if(!cleanLabel){
+    throw new Error('Gmail sync requires a nonempty configured label; mailbox-wide sync is disabled')
+   }
+   const q=buildGmailQuery(cleanLabel,lookbackDays,nowFn().getTime(),since)
    const accessToken=await getAccessToken()
-   const q=buildGmailQuery(label,lookbackDays,nowFn().getTime(),since)
    const listUrl=new URL(`${GMAIL_API_BASE}/messages`)
    listUrl.searchParams.set('q',q)
    listUrl.searchParams.set('maxResults',String(MAX_FETCH_MESSAGES))
