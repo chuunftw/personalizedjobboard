@@ -19,8 +19,9 @@ const GMAIL_API_BASE='https://gmail.googleapis.com/gmail/v1/users/me'
 const OAUTH_STATE_TTL_MS=10*60*1000
 const MIN_LOOKBACK_DAYS=1
 const MAX_LOOKBACK_DAYS=90
-const MAX_FETCH_MESSAGES=50
-const MAX_FETCH_PAGES=5
+const MAX_FETCH_MESSAGES=500
+const MAX_FETCH_PAGES=20
+const LIST_PAGE_SIZE=100
 const DEFAULT_GMAIL_TIMEOUT_MS=15_000
 const AUTH_ROW_ID='primary'
 
@@ -497,11 +498,16 @@ export function createOAuthGmailClient(db:DB,deps:GmailFetchDeps={}):GmailClient
    const ids:{id:string;threadId?:string}[]=[]
    const seenIds=new Set<string>()
    let pageToken:string|undefined
-   for(let page=0;page<MAX_FETCH_PAGES&&ids.length<MAX_FETCH_MESSAGES;page++){
+   let incomplete=false
+   for(let page=0;page<MAX_FETCH_PAGES;page++){
     const remaining=MAX_FETCH_MESSAGES-ids.length
+    if(remaining<=0){
+     incomplete=true
+     break
+    }
     const listUrl=new URL(`${GMAIL_API_BASE}/messages`)
     listUrl.searchParams.set('q',q)
-    listUrl.searchParams.set('maxResults',String(remaining))
+    listUrl.searchParams.set('maxResults',String(Math.min(LIST_PAGE_SIZE,remaining)))
     if(pageToken) listUrl.searchParams.set('pageToken',pageToken)
 
     const listResp=await fetchWithTimeout(fetchFn,listUrl.toString(),{
@@ -511,14 +517,29 @@ export function createOAuthGmailClient(db:DB,deps:GmailFetchDeps={}):GmailClient
      throw new Error(`Gmail list messages failed (HTTP ${listResp.status})`)
     }
     const listJson=await listResp.json() as {messages?:{id:string;threadId?:string}[];nextPageToken?:string}
+    let truncatedInPage=false
     for(const ref of listJson.messages||[]){
      if(!ref?.id||seenIds.has(ref.id)) continue
+     if(ids.length>=MAX_FETCH_MESSAGES){
+      truncatedInPage=true
+      break
+     }
      seenIds.add(ref.id)
      ids.push(ref)
-     if(ids.length>=MAX_FETCH_MESSAGES) break
     }
-    if(!listJson.nextPageToken||ids.length>=MAX_FETCH_MESSAGES) break
+    if(truncatedInPage){
+     incomplete=true
+     break
+    }
+    if(!listJson.nextPageToken) break
+    if(page===MAX_FETCH_PAGES-1){
+     incomplete=true
+     break
+    }
     pageToken=listJson.nextPageToken
+   }
+   if(incomplete){
+    throw new Error(`Gmail sync incomplete: exceeded safe limit (${MAX_FETCH_PAGES} pages / ${MAX_FETCH_MESSAGES} messages); cursor was not advanced`)
    }
 
    const alerts:Alert[]=[]
@@ -526,7 +547,10 @@ export function createOAuthGmailClient(db:DB,deps:GmailFetchDeps={}):GmailClient
     const msgResp=await fetchWithTimeout(fetchFn,`${GMAIL_API_BASE}/messages/${encodeURIComponent(ref.id)}?format=full`,{
      headers:{authorization:`Bearer ${accessToken}`},
     },timeoutMs)
-    if(!msgResp.ok) continue
+    if(msgResp.status===404) continue
+    if(!msgResp.ok){
+     throw new Error(`Gmail get message failed (HTTP ${msgResp.status})`)
+    }
     const msg=await msgResp.json() as GmailMessageResponse
     const internalMs=msg.internalDate?Number(msg.internalDate):NaN
     const date=Number.isFinite(internalMs)?new Date(internalMs).toISOString():nowFn().toISOString()

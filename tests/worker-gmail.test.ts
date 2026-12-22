@@ -733,3 +733,83 @@ test('company matching rejects short substrings and partial company-only alerts'
   assert.equal(state(db).attention.filter(a=>a.action==='review_unmatched').length,2)
  }finally{db.close()}
 })
+
+test('Gmail sync fetches >50 messages across pages, fails incomplete pagination without advancing cursor, and retries non-404 message errors while skipping 404',async()=>{
+ const db=openStore(':memory:')
+ const env=makeEnv()
+ try{
+  put(db,'config','settings',{...defaults,label:'Careers',lookbackDays:7})
+  const {url}=createAuthUrl(db,{env,now:()=>new Date('2026-12-20T10:00:00.000Z')})
+  const stParam=new URL(url).searchParams.get('state')!
+  const authFetch:typeof fetch=async(input)=>{
+   if(String(input).includes('oauth2.googleapis.com/token')){
+    return jsonResponse({access_token:'tok-page-55',scope:GMAIL_READONLY_SCOPE,expires_in:3600})
+   }
+   return jsonResponse({emailAddress:'candidate@example.org'})
+  }
+  await handleCallback(db,{code:'ok',state:stParam},{env,fetchImpl:authFetch,now:()=>new Date('2026-12-20T10:00:00.000Z')})
+
+  // 1. 55 messages across 3 pages; msg-3 returns transient 503 once, msg-4 returns 404 (deleted).
+  const allIds=Array.from({length:55},(_,i)=>`msg-${i+1}`)
+  let failMsg3Once=true
+  const makeMsgResp=(id:string)=>{
+   const bodyB64=Buffer.from(`https://example.org/jobs/${id}`,'utf8').toString('base64url')
+   return jsonResponse({
+    id,
+    threadId:`thr-${id}`,
+    internalDate:String(new Date('2026-12-20T10:01:00.000Z').getTime()),
+    payload:{
+     mimeType:'text/plain',
+     headers:[
+      {name:'Subject',value:`Indeed Job Alert: Role ${id}`},
+      {name:'From',value:'alert@indeed.com'},
+     ],
+     body:{data:bodyB64},
+    },
+   })
+  }
+  const fetch55:typeof fetch=async(input)=>{
+   const u=new URL(String(input))
+   if(u.pathname.endsWith('/messages')){
+    const pt=u.searchParams.get('pageToken')
+    if(!pt) return jsonResponse({messages:allIds.slice(0,20).map(id=>({id})),nextPageToken:'p2'})
+    if(pt==='p2') return jsonResponse({messages:allIds.slice(20,40).map(id=>({id})),nextPageToken:'p3'})
+    return jsonResponse({messages:allIds.slice(40,55).map(id=>({id}))})
+   }
+   const id=u.pathname.split('/').pop()!
+   if(id==='msg-3'&&failMsg3Once){
+    failMsg3Once=false
+    return jsonResponse({error:'backend unavailable'},503)
+   }
+   if(id==='msg-4'){
+    return jsonResponse({error:'not found'},404)
+   }
+   return makeMsgResp(id)
+  }
+
+  // First sync hits transient 503 on msg-3 -> throws, MUST NOT advance lastSync!
+  await assert.rejects(
+   syncLeads(db,{env,fetchImpl:fetch55,now:()=>new Date('2026-12-20T10:05:00.000Z'),onLeads:async()=>{}}),
+   /HTTP 503/,
+  )
+  assert.equal(state(db,{env}).gmail.lastSync,undefined)
+
+  // Retry succeeds: fetches all 54 surviving messages (55 listed minus deleted 404 msg-4) and advances lastSync!
+  const leads=await syncLeads(db,{env,fetchImpl:fetch55,now:()=>new Date('2026-12-20T10:06:00.000Z'),onLeads:async()=>{}})
+  assert.equal(leads.length,54)
+  assert.equal(state(db,{env}).gmail.lastSync,'2026-12-20T10:06:00.000Z')
+
+  // 2. Endless nextPageToken exceeding page cap MUST throw incomplete error and NOT advance lastSync!
+  let pageCount=0
+  const endlessFetch:typeof fetch=async()=>{
+   pageCount++
+   return jsonResponse({messages:[{id:`endless-${pageCount}`}],nextPageToken:`next-${pageCount}`})
+  }
+  await assert.rejects(
+   syncLeads(db,{env,fetchImpl:endlessFetch,now:()=>new Date('2026-12-20T10:20:00.000Z'),onLeads:async()=>{}}),
+   /incomplete/i,
+  )
+  assert.equal(pageCount,20)
+  assert.equal(state(db,{env}).gmail.lastSync,'2026-12-20T10:06:00.000Z')
+ }finally{db.close()}
+})
