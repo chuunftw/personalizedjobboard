@@ -386,6 +386,7 @@ type SyncInternalResult={
  alerts:Alert[]
  leads:Alert[]
  ok:boolean
+ error?:string
 }
 
 async function syncInternal(
@@ -429,8 +430,9 @@ async function syncInternal(
   recordGmailSyncResult(db,{lastSync:nowIso,nextSync,lastError:undefined})
   return {alerts:processed.processedAlerts,leads:processed.leadAlerts,ok:true}
  }catch(error){
-  recordGmailSyncResult(db,{nextSync,lastError:sanitizeErrorMessage(error)})
-  return {alerts:[],leads:[],ok:false}
+  const safeError=sanitizeErrorMessage(error)
+  recordGmailSyncResult(db,{nextSync,lastError:safeError})
+  return {alerts:[],leads:[],ok:false,error:safeError}
  }
 }
 
@@ -440,6 +442,17 @@ export async function sync(
 ):Promise<Alert[]>{
  const res=await syncInternal(db,opts)
  return res.alerts
+}
+
+export async function syncLeads(
+ db:DB,
+ opts?:{client?:GmailClient;alerts?:Alert[];now?:string|(()=>Date);env?:NodeJS.ProcessEnv;fetchImpl?:typeof fetch},
+):Promise<Alert[]>{
+ const res=await syncInternal(db,opts)
+ if(!res.ok){
+  throw new Error(res.error||'Gmail sync failed')
+ }
+ return res.leads
 }
 
 export function disconnect(db:DB,env:NodeJS.ProcessEnv=process.env):GmailStatus{
