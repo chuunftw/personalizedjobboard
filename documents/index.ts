@@ -478,9 +478,6 @@ export async function draft(db: DB, job: Job, model: Model): Promise<Packet> {
     `Post-edit claim validation: ${resumeValidation.accepted.length} accepted, ${resumeValidation.rejected.length} rejected`,
     `PDF extraction order verified: ${pdfCheck.ok ? 'PASS' : 'WARN'}`,
   ]
-  if (currentSettings.label) {
-    textParts.push(`Packet label: ${cleanUnicode(currentSettings.label).text}`)
-  }
   if (rawCover.include && finalCoverParagraphs.length > 0) {
     textParts.push('', 'COVER LETTER', ...finalCoverParagraphs)
   }
