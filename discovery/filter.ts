@@ -117,27 +117,45 @@ export function parseQuery(query: string): ParseQueryResult {
     clarifications.push('Term season was mentioned without a year (e.g., "Summer 2027"). Specify a full term to filter strictly.')
   }
 
-  // Pay detection.
-  const payCueMatch = text.match(/\b(?:paying|pay|salary|wage|over|above|at least|minimum|min|>=|>)\s*(?:over|above|at least|minimum|min|>=|>)?\s*(?:ca\$|au\$|us\$|c\$|a\$|cad|usd|eur|gbp|aud|[$€£])?\s*(\d{1,3}(?:,\d{3})+|\d+(?:\.\d{1,2})?)(k)?(?:\s*(?:\/|per|an|a)\s*(?:hour|hr|year|yr|month|mo|week|wk))?/i)
-  if (payCueMatch || /[$€£]\s*\d/.test(text)) {
+  // Pay detection (with explicit exclusive ">" vs inclusive ">=" operator parsing).
+  const hasExplicitPayCue = /\b(?:paying|pay|salary|wage)\b/i.test(text) || /[$€£]\s*\d|\b(?:usd|cad|eur|gbp|aud)\s*\d/i.test(text)
+  const exclusiveMatch = matchNonDuration(text, PAY_EXCLUSIVE_RE)
+  const inclusiveMatch = matchNonDuration(text, PAY_INCLUSIVE_RE)
+  const operatorMatch = inclusiveMatch ?? exclusiveMatch
+
+  if (hasExplicitPayCue || operatorMatch) {
     const parsedPay = extractPay(text, locations.join(', '))
     let pay = parsedPay.pay
     let currency = parsedPay.currency
     let period = parsedPay.period
-    if (pay === undefined && payCueMatch) {
-      const rawNum = Number(payCueMatch[1].replace(/,/g, ''))
-      if (Number.isFinite(rawNum) && rawNum > 0) {
-        pay = payCueMatch[2] ? rawNum * 1000 : rawNum
+
+    if (pay === undefined) {
+      const cueSource = operatorMatch ?? (hasExplicitPayCue ? matchNonDuration(text, new RegExp(`\\b(?:paying|pay|salary|wage)\\b\\s*${PAY_CUR_PAT}?\\s*${PAY_NUM_PAT}${PAY_UNIT_PAT}?`, 'i')) : null)
+      if (cueSource) {
+        // Extract numeric/k/unit groups from whichever alternative matched.
+        const useAlt = cueSource[1] === undefined && cueSource[5] !== undefined
+        const numGroup = useAlt ? cueSource[5] : cueSource[1]
+        const kGroup = useAlt ? cueSource[6] : cueSource[2]
+        const unitGroup = useAlt ? (cueSource[7] ?? cueSource[8]) : (cueSource[3] ?? cueSource[4])
+        if (numGroup) {
+          const rawNum = Number(numGroup.replace(/,/g, ''))
+          if (Number.isFinite(rawNum) && rawNum > 0) {
+            pay = kGroup ? rawNum * 1000 : rawNum
+          }
+        }
+        if (!period && unitGroup) {
+          period = normalizePeriod(unitGroup)
+        }
       }
     }
+
     if (pay !== undefined) {
       filters.minPay = pay
+      const exclusivePay = parsePayOperator(text)
+      if (exclusivePay !== undefined) filters.exclusivePay = exclusivePay
       if (currency) filters.currency = currency
       if (period) filters.period = period
 
-      if (/\b(?:over|above|more than)\s*(?:ca\$|au\$|us\$|c\$|a\$|cad|usd|eur|gbp|aud|[$€£])?\s*\d/i.test(text) || />\s*(?:[$€£])?\s*\d/.test(text)) {
-        clarifications.push(`Interpreted "over ${currency ? currency + ' ' : ''}${pay}${period ? '/' + period : ''}" as minPay ${pay} (inclusive); raise minPay to ${pay + 1} to exclude exact matches.`)
-      }
       if (!currency) {
         clarifications.push('Pay currency was not specified. Set currency (e.g., USD, CAD, EUR) to prevent cross-currency mismatches.')
       }
@@ -186,6 +204,28 @@ export function parseQuery(query: string): ParseQueryResult {
   return { filters, clarifications }
 }
 
+const PAY_CUR_PAT = '(?:ca\\$|au\\$|us\\$|c\\$|a\\$|\\bcad\\b|\\busd\\b|\\beur\\b|\\bgbp\\b|\\baud\\b|[$€£])'
+const PAY_NUM_PAT = '(\\d{1,3}(?:,\\d{3})+(?:\\.\\d{1,2})?|\\d+(?:\\.\\d{1,2})?)(k)?'
+const PAY_UNIT_PAT = '(?:\\s*(?:\\/|per\\s+|an\\s+|a\\s+|-)\\s*(hour|hr|hrs|hourly|year|yr|yrs|yearly|annual|annually|month|mo|monthly|week|wk|weekly)\\b|\\s+(hourly|annually|yearly|monthly|weekly)\\b)'
+const NON_PAY_AFTER_RE = /^\s*(?:days?|weeks?|ago|old|years?\s+(?:of\s+)?exp)/i
+const PAY_EXCLUSIVE_RE = new RegExp(`(?:\\b(?:strictly\\s+)?(?:over|above|more\\s+than|greater\\s+than|higher\\s+than|exceed(?:s|ing)?)\\b|(?<![<>=])>(?!=))\\s*${PAY_CUR_PAT}?\\s*${PAY_NUM_PAT}${PAY_UNIT_PAT}?`, 'i')
+const PAY_INCLUSIVE_RE = new RegExp(`(?:\\b(?:at\\s+least|minimum|min|no\\s+less\\s+than)\\b|>=)\\s*${PAY_CUR_PAT}?\\s*${PAY_NUM_PAT}${PAY_UNIT_PAT}?|${PAY_CUR_PAT}?\\s*${PAY_NUM_PAT}(?:\\s*\\+|\\s+or\\s+more\\b|\\s+(?:minimum|min)\\b)${PAY_UNIT_PAT}?`, 'i')
+
+function matchNonDuration(text: string, re: RegExp): RegExpMatchArray | null {
+  const m = text.match(re)
+  if (!m || m.index === undefined) return null
+  const after = text.slice(m.index + m[0].length)
+  if (NON_PAY_AFTER_RE.test(after)) return null
+  return m
+}
+
+function parsePayOperator(text: string): boolean | undefined {
+  // Check inclusive first when explicit >=, at least, minimum, +, or "or more" is bound to the pay amount.
+  if (matchNonDuration(text, PAY_INCLUSIVE_RE)) return false
+  if (matchNonDuration(text, PAY_EXCLUSIVE_RE)) return true
+  return undefined
+}
+
 function usesRemoteOrLocation(query?: string): boolean {
   if (!query) return false
   return /\bremote\b.{0,24}\bor\b|\bor\b.{0,24}\bremote\b/i.test(query)
@@ -215,6 +255,7 @@ function sanitizeModelFilters(raw: unknown): Partial<Filters> {
   if (locations) out.locations = locations
   if (typeof src.region === 'string' && src.region.trim()) out.region = normalizeRegionCode(src.region)
   if (typeof src.minPay === 'number' && Number.isFinite(src.minPay) && src.minPay >= 0) out.minPay = src.minPay
+  // exclusivePay is parsed strictly in code and never accepted from model output.
   if (typeof src.currency === 'string') {
     const c = normalizeCurrency(src.currency)
     if (c) out.currency = c
@@ -278,6 +319,8 @@ export async function resolveFilters(
 
   // Merge priority: explicit caller `base` > rule-based `parsed.filters` > sanitized `modelPartial`.
   // The model can fill missing constraints, never remove or weaken explicit caller filters.
+  // exclusivePay is strictly code-controlled and never taken from model output.
+  delete modelPartial.exclusivePay
   const merged: Filters = { ...modelPartial, ...parsed.filters, ...base }
   // Explicit strict requests (filter `strict: true` or strict wording in query) override `allowUnknown: true` preferences.
   if (base.strict === true || parsed.filters.strict === true) {
@@ -565,12 +608,17 @@ export function evaluateJob(job: Job, filters: Filters, nowMs: number = Date.now
           return { passed: false, reasons: ['Pay amount unknown'], unknownExcluded: true, unknownReason: 'pay' }
         }
         reasons.push('Pay unlisted (included via inclusive policy)')
-      } else if (job.pay < filters.minPay) {
-        return { passed: false, reasons: [`Pay ${job.pay} below minimum ${filters.minPay}`] }
       } else {
+        const exclusive = filters.exclusivePay === true
+        const failsMinPay = exclusive ? job.pay <= filters.minPay : job.pay < filters.minPay
+        if (failsMinPay) {
+          const opText = exclusive ? 'not over' : 'below minimum'
+          return { passed: false, reasons: [`Pay ${job.pay} ${opText} ${filters.minPay}`] }
+        }
         const cur = job.currency ? `${job.currency} ` : ''
         const per = job.period ? `/${job.period}` : ''
-        reasons.push(`Pay: ${cur}${job.pay}${per} (>= ${filters.minPay})`)
+        const cmp = exclusive ? '>' : '>='
+        reasons.push(`Pay: ${cur}${job.pay}${per} (${cmp} ${filters.minPay})`)
       }
     }
   }

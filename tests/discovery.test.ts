@@ -479,9 +479,10 @@ test('search parses plain-English query, enforces all explicit criteria in code,
   assert.deepEqual(strictIds, ['match-nyc-onsite', 'match-remote-us'])
   assert.equal(strictRes.filters.term, 'Summer 2027')
   assert.equal(strictRes.filters.minPay, 30)
+  assert.equal(strictRes.filters.exclusivePay, true)
   assert.equal(strictRes.filters.currency, 'USD')
   assert.equal(strictRes.filters.period, 'hour')
-  assert.ok(strictRes.clarifications.some(c => /minPay 30/i.test(c)))
+  assert.equal(strictRes.clarifications.some(c => /inclusive.*minPay 30/i.test(c)), false)
   assert.ok(strictRes.clarifications.some(c => /allowUnknown: true/i.test(c)))
 
   // Every returned job includes evidence reasons.
@@ -818,6 +819,206 @@ test('explicit strict salary and term requests override allowUnknown true from p
     true,
   )
   assert.equal(inclusiveRes.jobs.length, 4)
+
+  db.close()
+})
+
+test('exclusivePay distinguishes over vs at least across search, eligibility, model output, and strict unknown policy', async () => {
+  const db = openStore(':memory:')
+  const now = daysAgoIso(1)
+
+  const jobs: Job[] = [
+    {
+      id: 'pay-34-99',
+      title: 'Software Engineering Intern',
+      company: 'Low Pay Co',
+      url: 'https://example.org/p1',
+      source: 'fixture',
+      location: 'Remote - US',
+      mode: 'Remote',
+      term: 'Summer 2027',
+      employment: 'internship',
+      level: 'intern',
+      pay: 34.99,
+      currency: 'USD',
+      period: 'hour',
+      posted: now,
+    },
+    {
+      id: 'pay-exact-35',
+      title: 'Software Engineering Intern',
+      company: 'Exact Pay Co',
+      url: 'https://example.org/p2',
+      source: 'fixture',
+      location: 'Remote - US',
+      mode: 'Remote',
+      term: 'Summer 2027',
+      employment: 'internship',
+      level: 'intern',
+      pay: 35,
+      currency: 'USD',
+      period: 'hour',
+      posted: now,
+    },
+    {
+      id: 'pay-35-01',
+      title: 'Software Engineering Intern',
+      company: 'Above Pay Co',
+      url: 'https://example.org/p3',
+      source: 'fixture',
+      location: 'Remote - US',
+      mode: 'Remote',
+      term: 'Summer 2027',
+      employment: 'internship',
+      level: 'intern',
+      pay: 35.01,
+      currency: 'USD',
+      period: 'hour',
+      posted: now,
+    },
+    {
+      id: 'pay-40',
+      title: 'Software Engineering Intern',
+      company: 'Higher Pay Co',
+      url: 'https://example.org/p4',
+      source: 'fixture',
+      location: 'Remote - US',
+      mode: 'Remote',
+      term: 'Summer 2027',
+      employment: 'internship',
+      level: 'intern',
+      pay: 40,
+      currency: 'USD',
+      period: 'hour',
+      posted: now,
+    },
+    {
+      id: 'pay-range-35-45',
+      title: 'Software Engineering Intern',
+      company: 'Range Pay Co',
+      url: 'https://example.org/p5',
+      source: 'fixture',
+      location: 'Remote - US',
+      mode: 'Remote',
+      term: 'Summer 2027',
+      employment: 'internship',
+      level: 'intern',
+      description: 'Summer 2027 internship. Pay: $35 - $45/hr USD.',
+      posted: now,
+    },
+    {
+      id: 'pay-missing',
+      title: 'Software Engineering Intern',
+      company: 'Unlisted Pay Co',
+      url: 'https://example.org/p6',
+      source: 'fixture',
+      location: 'Remote - US',
+      mode: 'Remote',
+      term: 'Summer 2027',
+      employment: 'internship',
+      level: 'intern',
+      posted: now,
+    },
+  ]
+  for (const job of jobs) put(db, 'jobs', job.id, job)
+  // Normalize range pay so the test mirrors ingested jobs (lower bound 35).
+  const rangeJob = paste(db, {
+    url: 'https://example.org/p5',
+    title: 'Software Engineering Intern',
+    company: 'Range Pay Co',
+    description: 'Summer 2027 internship. Remote - US. Pay: $35 - $45/hr USD.',
+  })
+  put(db, 'jobs', rangeJob.id, { ...rangeJob, location: 'Remote - US', posted: now })
+
+  // "over $35/hour" excludes exact 35 (and range starting at 35) while allowing 35.01 and 40.
+  const overRes = await search(db, 'software engineering internships summer 2027 over $35/hour', { region: 'US' }, true)
+  assert.equal(overRes.filters.minPay, 35)
+  assert.equal(overRes.filters.exclusivePay, true)
+  assert.deepEqual(overRes.jobs.map(j => j.id).sort(), ['pay-35-01', 'pay-40'])
+  assert.ok(overRes.jobs.every(j => j.reasons?.some(r => /\(> 35\)/.test(r))))
+
+  // "at least $35/hour" includes exact 35 and range starting at 35, excludes 34.99.
+  const atLeastRes = await search(db, 'software engineering internships summer 2027 at least $35/hour', { region: 'US' }, true)
+  assert.equal(atLeastRes.filters.minPay, 35)
+  assert.equal(atLeastRes.filters.exclusivePay, false)
+  assert.deepEqual(atLeastRes.jobs.map(j => j.id).sort(), ['pay-35-01', 'pay-40', 'pay-exact-35', 'pay-range-35-45'])
+  assert.ok(atLeastRes.jobs.every(j => j.reasons?.some(r => /\(>= 35\)/.test(r))))
+
+  // Model cannot override exclusivePay in either direction.
+  const flipToInclusiveModel: Model = async (task) => (task === 'search' ? { exclusivePay: false, minPay: 20 } : null)
+  const overWithModel = await search(db, 'software engineering internships summer 2027 over $35/hour', { region: 'US' }, true, flipToInclusiveModel)
+  assert.equal(overWithModel.filters.exclusivePay, true)
+  assert.equal(overWithModel.filters.minPay, 35)
+  assert.deepEqual(overWithModel.jobs.map(j => j.id).sort(), ['pay-35-01', 'pay-40'])
+
+  const flipToExclusiveModel: Model = async (task) => (task === 'search' ? { exclusivePay: true } : null)
+  const atLeastWithModel = await search(db, 'software engineering internships summer 2027 at least $35/hour', { region: 'US' }, true, flipToExclusiveModel)
+  assert.equal(atLeastWithModel.filters.exclusivePay, false)
+  assert.ok(atLeastWithModel.jobs.some(j => j.id === 'pay-exact-35'))
+
+  // Background/eligibility (interpret: false) preserves Filters.exclusivePay directly.
+  const bgOver = await search(db, '', { minPay: 35, exclusivePay: true, currency: 'USD', period: 'hour', region: 'US' }, false)
+  assert.deepEqual(bgOver.jobs.map(j => j.id).sort(), ['pay-35-01', 'pay-40'])
+  const bgAtLeast = await search(db, '', { minPay: 35, exclusivePay: false, currency: 'USD', period: 'hour', region: 'US' }, false)
+  assert.deepEqual(bgAtLeast.jobs.map(j => j.id).sort(), ['pay-35-01', 'pay-40', 'pay-exact-35', 'pay-range-35-45'])
+
+  // strict stays orthogonal as the unknown policy:
+  // - over + allowUnknown: true excludes 35 AND includes missing pay.
+  const overInclusiveUnknown = await search(db, 'software engineering internships summer 2027 over $35/hour', { region: 'US', allowUnknown: true }, true)
+  assert.equal(overInclusiveUnknown.filters.exclusivePay, true)
+  assert.equal(overInclusiveUnknown.filters.strict, undefined)
+  assert.deepEqual(overInclusiveUnknown.jobs.map(j => j.id).sort(), ['pay-35-01', 'pay-40', 'pay-missing'])
+
+  // - at least + strict: true includes 35 AND excludes missing pay.
+  const atLeastStrictUnknown = await search(db, 'software engineering internships summer 2027 at least $35/hour', { region: 'US', strict: true }, true)
+  assert.equal(atLeastStrictUnknown.filters.exclusivePay, false)
+  assert.equal(atLeastStrictUnknown.filters.strict, true)
+  assert.deepEqual(atLeastStrictUnknown.jobs.map(j => j.id).sort(), ['pay-35-01', 'pay-40', 'pay-exact-35', 'pay-range-35-45'])
+
+  // Symbolic and alternate phrasing, plus amount/period ambiguity and duration non-interference.
+  const symGt = await search(db, 'intern >$35/hr', {}, true)
+  assert.equal(symGt.filters.minPay, 35)
+  assert.equal(symGt.filters.exclusivePay, true)
+  assert.equal(symGt.filters.period, 'hour')
+
+  const symGte = await search(db, 'intern >=$35/hr', {}, true)
+  assert.equal(symGte.filters.minPay, 35)
+  assert.equal(symGte.filters.exclusivePay, false)
+  assert.equal(symGte.filters.period, 'hour')
+
+  const plusPay = await search(db, 'intern $35+/hr', {}, true)
+  assert.equal(plusPay.filters.minPay, 35)
+  assert.equal(plusPay.filters.exclusivePay, false)
+
+  const orMorePay = await search(db, 'intern 35 or more an hour', {}, true)
+  assert.equal(orMorePay.filters.minPay, 35)
+  assert.equal(orMorePay.filters.exclusivePay, false)
+  assert.equal(orMorePay.filters.currency, undefined)
+  assert.equal(orMorePay.filters.period, 'hour')
+  assert.ok(orMorePay.clarifications.some(c => /currency/i.test(c)))
+
+  const ambigOver = await search(db, 'intern over $35', {}, true)
+  assert.equal(ambigOver.filters.minPay, 35)
+  assert.equal(ambigOver.filters.exclusivePay, true)
+  assert.equal(ambigOver.filters.currency, 'USD')
+  assert.equal(ambigOver.filters.period, undefined)
+  assert.ok(ambigOver.clarifications.some(c => /period/i.test(c)))
+
+  const ambigBare = await search(db, 'intern over 35', {}, true)
+  assert.equal(ambigBare.filters.minPay, 35)
+  assert.equal(ambigBare.filters.exclusivePay, true)
+  assert.equal(ambigBare.filters.currency, undefined)
+  assert.equal(ambigBare.filters.period, undefined)
+  assert.ok(ambigBare.clarifications.some(c => /currency/i.test(c)))
+  assert.ok(ambigBare.clarifications.some(c => /period/i.test(c)))
+
+  const unrelatedOver = await search(db, 'intern over the summer at least $35/hour', {}, true)
+  assert.equal(unrelatedOver.filters.minPay, 35)
+  assert.equal(unrelatedOver.filters.exclusivePay, false)
+
+  const durationOnly = await search(db, 'intern posted more than 7 days ago', {}, true)
+  assert.equal(durationOnly.filters.minPay, undefined)
+  assert.equal(durationOnly.filters.exclusivePay, undefined)
 
   db.close()
 })
