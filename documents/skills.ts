@@ -476,15 +476,38 @@ function toCompleteSentence(text: string): string {
   return sentence
 }
 
-function extractCandidateName(contactLines: TailoredFact[]): string | null {
+export type CandidateNameMatch = {
+  name: string
+  factId: string
+}
+
+const NAME_TOKEN_RE = /^\p{Lu}[\p{L}'’-]*\.?$/u
+
+const NON_NAME_WORDS = new Set([
+  'new', 'san', 'los', 'las', 'bay', 'area', 'north', 'south', 'east', 'west',
+  'united', 'states', 'york', 'francisco', 'angeles', 'city', 'county', 'state',
+  'street', 'avenue', 'road', 'suite', 'remote', 'hybrid', 'onsite', 'location',
+  'address', 'phone', 'email', 'mobile', 'linkedin', 'github', 'portfolio',
+  'website', 'contact', 'info', 'summary', 'profile', 'resume', 'curriculum',
+  'vitae', 'available', 'immediately', 'now', 'open', 'authorized', 'citizen',
+  'visa', 'engineer', 'developer', 'intern', 'manager', 'designer', 'analyst',
+  'software', 'data', 'product', 'senior', 'junior', 'lead', 'staff',
+])
+
+export function extractCandidateName(contactLines: TailoredFact[]): CandidateNameMatch | null {
   for (const line of contactLines) {
+    if (!line.fact.verified || line.fact.conflict) continue
     const firstPart = line.fact.text.split('|')[0]?.trim() ?? ''
-    if (!firstPart) continue
-    if (firstPart.includes('@') || firstPart.includes('://')) continue
+    if (!firstPart || firstPart.length < 4 || firstPart.length > 60) continue
+    if (/[@:,;/\\()\d]/.test(firstPart)) continue
     if (/^(?:www\.|linkedin\.com|github\.com)/i.test(firstPart)) continue
-    if (/\d{3}[-.\s]\d{3}[-.\s]\d{4}/.test(firstPart)) continue
-    if (firstPart.length < 2 || firstPart.length > 80) continue
-    return firstPart
+
+    const tokens = firstPart.split(/\s+/).filter(Boolean)
+    if (tokens.length < 2 || tokens.length > 4) continue
+    if (!tokens.every(tok => NAME_TOKEN_RE.test(tok))) continue
+    if (tokens.some(tok => NON_NAME_WORDS.has(tok.toLowerCase().replace(/\.$/, '')))) continue
+
+    return { name: firstPart, factId: line.fact.id }
   }
   return null
 }
@@ -657,11 +680,10 @@ export function buildCoverLetter(
     'signoff',
   )
 
-  // Only add a sign-off when a verified candidate name is actually present (no dangling "Sincerely,").
-  const signOffName = extractCandidateName(contactLines)
-  if (signOffName) {
-    const nameFactId = contactLines[0]?.fact.id
-    pushUnique(`Sincerely,\n${signOffName}`, nameFactId ? [nameFactId] : [], 'signoff')
+  // Only add a sign-off when a verified candidate name is matched, using that exact fact's ID.
+  const candidate = extractCandidateName(contactLines)
+  if (candidate) {
+    pushUnique(`Sincerely,\n${candidate.name}`, [candidate.factId], 'signoff')
   }
 
   return { include: true, reason, paragraphs }

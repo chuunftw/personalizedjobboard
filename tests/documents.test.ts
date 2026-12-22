@@ -24,6 +24,7 @@ import {
   validateClaims,
   verifyPdfExtractionOrder,
 } from '../documents/index'
+import { buildCoverLetter, extractCandidateName } from '../documents/skills'
 
 const tempHomes: string[] = []
 
@@ -625,4 +626,73 @@ test('demo exampleProfile + sample with cover=true cv=true passes PDF order, cas
   } finally {
     db.close()
   }
+})
+
+test('extractCandidateName and cover-letter signoff bind provenance to matched name fact and omit when uncertain', () => {
+  const emailFirst = [
+    {
+      fact: { id: 'c-email', text: 'alex.sample@example.org', source: 'profile', verified: true },
+      section: 'contact' as const,
+      relevance: 0,
+      matchedTerms: [],
+    },
+    {
+      fact: { id: 'c-loc', text: 'New York, NY', source: 'profile', verified: true },
+      section: 'contact' as const,
+      relevance: 0,
+      matchedTerms: [],
+    },
+    {
+      fact: { id: 'c-arb', text: 'Available Immediately', source: 'profile', verified: true },
+      section: 'contact' as const,
+      relevance: 0,
+      matchedTerms: [],
+    },
+    {
+      fact: { id: 'c-name', text: 'Alex Sample | (555) 010-9999', source: 'resume.pdf', verified: true },
+      section: 'contact' as const,
+      relevance: 0,
+      matchedTerms: [],
+    },
+  ]
+
+  const match = extractCandidateName(emailFirst)
+  assert.deepEqual(match, { name: 'Alex Sample', factId: 'c-name' })
+
+  const tailoredWithBody = [
+    ...emailFirst,
+    {
+      fact: { id: 'e-1', text: 'Built a TypeScript CLI tool for automated checks.', source: 'resume.pdf', verified: true },
+      section: 'projects' as const,
+      relevance: 5,
+      matchedTerms: ['TypeScript'],
+    },
+  ]
+  const dummyAts = { matchScore: 100, evidence: [], matched: ['TypeScript'], partial: [], missing: [], formattingChecks: [], warnings: [] }
+  const cover = buildCoverLetter(sample, tailoredWithBody, dummyAts, { ...defaults, cover: true })
+  const signoff = cover.paragraphs.find(p => p.text.startsWith('Sincerely,'))
+  assert.ok(signoff, 'Expected sign-off when verified name fact exists')
+  assert.equal(signoff!.text, 'Sincerely,\nAlex Sample')
+  assert.deepEqual(signoff!.factIds, ['c-name'])
+  assert.ok(!signoff!.factIds.includes('c-email'))
+
+  // Uncertain contact lines (email, location, label, arbitrary words, unverified name) must omit sign-off.
+  const uncertainContacts = [
+    { fact: { id: 'u1', text: 'contact@example.org', source: 'p', verified: true }, section: 'contact' as const, relevance: 0, matchedTerms: [] },
+    { fact: { id: 'u2', text: 'San Francisco, CA', source: 'p', verified: true }, section: 'contact' as const, relevance: 0, matchedTerms: [] },
+    { fact: { id: 'u3', text: 'Remote', source: 'p', verified: true }, section: 'contact' as const, relevance: 0, matchedTerms: [] },
+    { fact: { id: 'u4', text: 'Location: Austin', source: 'p', verified: true }, section: 'contact' as const, relevance: 0, matchedTerms: [] },
+    { fact: { id: 'u5', text: 'Available Now', source: 'p', verified: true }, section: 'contact' as const, relevance: 0, matchedTerms: [] },
+    { fact: { id: 'u6', text: 'Software Engineer', source: 'p', verified: true }, section: 'contact' as const, relevance: 0, matchedTerms: [] },
+    { fact: { id: 'u7', text: 'Jordan Example | (555) 010-2222', source: 'p', verified: false }, section: 'contact' as const, relevance: 0, matchedTerms: [] },
+  ]
+  assert.equal(extractCandidateName(uncertainContacts), null)
+
+  const coverNoSignoff = buildCoverLetter(
+    sample,
+    [...uncertainContacts, tailoredWithBody[tailoredWithBody.length - 1]],
+    dummyAts,
+    { ...defaults, cover: true },
+  )
+  assert.ok(!coverNoSignoff.paragraphs.some(p => /Sincerely,/i.test(p.text)))
 })
