@@ -2,7 +2,7 @@ import {get,settings,type DB} from './store'
 import type {Job, Alert} from './types'
 import {scan,search,evaluateJob,keywordScore} from '../discovery'
 import {createModel} from '../providers'
-import {draft} from '../documents'
+import {draft,profile} from '../documents'
 
 export function hooks(db:DB){
   async function eligible(job:Job){
@@ -14,7 +14,11 @@ export function hooks(db:DB){
   }
   return {
     eligible,
-    draft:(job:Job)=>Promise.resolve(draft(db,job,createModel(db))),
+    async draft(job:Job){
+      if(!profile(db).facts.some(f=>f.verified && !f.conflict && f.text.trim()))
+        throw Error('Verify profile facts before drafting.')
+      return draft(db,job,createModel(db))
+    },
     async scan(alerts:Alert[]){
       await scan(db,alerts)
       return (await search(db,'',settings(db).filters,false,createModel(db))).jobs

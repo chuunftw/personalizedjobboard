@@ -59,7 +59,7 @@ async function handle(db:DB,req:Request){
       await worker.manual(db,b.job,b.status,b.date);break
     case 'correct':await worker.correct(db,b.id,b.status);break
     case 'resolve':await worker.resolve(db,b.id,b.value);break
-    case 'sync':await hooks(db).alerts(await worker.syncLeads(db));break
+    case 'sync':await worker.syncLeads(db,{onLeads:hooks(db).alerts});break
     case 'disconnect':await worker.disconnect(db);break
     default:throw Error()
   }

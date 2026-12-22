@@ -39,7 +39,7 @@ try {
   assert.equal(initial.workerOnline,false)
   await assert.rejects(action('settings',{settings:{...initial.settings,live:true}}),/approved connector/)
   assert.equal((await action('state')).settings.live,false)
-  await action('settings',{settings:{...initial.settings,intervalMinutes:42}})
+  await action('settings',{settings:{...initial.settings,intervalMinutes:42,cover:true,cv:true}})
   assert.equal((await action('state')).settings.intervalMinutes,42)
   assert.equal(initial.settings.live,false)
   const jobId='demo-1'
@@ -110,7 +110,10 @@ try {
   assert.ok(profile.files.some(f=>f.preview.includes('SQL')))
   const packet=await action('preview',{jobId})
   assert.ok(!packet.text.includes('SQL'))
-  assert.ok(packet.files.length)
+  assert.equal(packet.files.length,4)
+  assert.match(packet.text,/CURRICULUM VITAE/i)
+  assert.doesNotMatch(packet.text,/Sincerely,\s*$/i)
+  assert.ok(!packet.warnings.some(s=>/extraction order/i.test(s)))
   for(const file of packet.files){
     const url=new URL(file.url,origin)
     assert.equal(url.origin,origin)
