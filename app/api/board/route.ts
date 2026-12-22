@@ -32,6 +32,7 @@ async function handle(db:DB,req:Request){
       profile:await docs.profile(db),jobs:(await discovery.search(db,'',settings(db).filters,false)).jobs,usage:await usage(db)}
     case 'settings':
       if(!validSettings(b.settings)) return {error:'Check the schedule, limits and Gmail lookback (1–90 days).'}
+      if(b.settings.live) return {error:'Live submission requires an approved connector, scope and daily limit.'}
       if(b.settings.feeds.some((url:string)=>!discovery.isAllowedFeedUrl(url))) return {error:'Use a supported Greenhouse, Lever or Ashby feed URL.'}
       put(db,'config','settings',b.settings)
       break
@@ -58,7 +59,7 @@ async function handle(db:DB,req:Request){
       await worker.manual(db,b.job,b.status,b.date);break
     case 'correct':await worker.correct(db,b.id,b.status);break
     case 'resolve':await worker.resolve(db,b.id,b.value);break
-    case 'sync':await hooks(db).alerts(await worker.sync(db));break
+    case 'sync':await hooks(db).alerts(await worker.syncLeads(db));break
     case 'disconnect':await worker.disconnect(db);break
     default:throw Error()
   }

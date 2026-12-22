@@ -37,7 +37,7 @@ The default folder is `$HOME\.personal-job-board`. Use an absolute BOARD_HOME ou
 
 The app starts in dry-run mode with the mock provider. Public Greenhouse, Lever and Ashby listings support discovery. A listing or job alert does not grant permission to submit. Use the employer form for jobs without a verified connector. Synthetic receipts are test records.
 
-Gmail is optional. Set GMAIL_EXPECTED_EMAIL in local.env. Choose a label and a bounded lookback before connecting. Google grants [read-only access](https://developers.google.com/workspace/gmail/api/auth/scopes) to the mailbox. The label limits what this app processes. Review [OAuth verification requirements](https://support.google.com/cloud/answer/9110914) before changing who can use the app. Keep mail classification local.
+Gmail is optional. Set GMAIL_EXPECTED_EMAIL in local.env. Choose a label and a bounded lookback before connecting. Google grants [read-only access](https://developers.google.com/workspace/gmail/api/auth/scopes) to the mailbox. The label limits what this app processes. Review [OAuth verification requirements](https://support.google.com/cloud/answer/9110914) before changing who can use the app. Google lists [single-user personal use](https://developers.google.com/identity/protocols/oauth2/production-readiness/restricted-scope-verification) as a possible exception to verification. You may still see a consent warning. Keep mail classification local.
 
 The workflow draws on [AI Job Search](https://github.com/ai-job-search-dev/ai-job-search) for profile review, drafting, evidence checks and outcome history. The local services are independent implementations.
 

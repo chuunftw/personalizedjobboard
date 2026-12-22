@@ -33,7 +33,14 @@ try {
     try {if((await fetch(origin)).ok) break} catch {}
     await new Promise(resolve=>setTimeout(resolve,500))
   }
+  const foreign=await fetch(origin+'/api/board',{method:'POST',headers:{origin:'https://example.org','content-type':'application/json'},body:JSON.stringify({action:'state'})})
+  assert.equal(foreign.status,403)
   const initial=await action('state')
+  assert.equal(initial.workerOnline,false)
+  await assert.rejects(action('settings',{settings:{...initial.settings,live:true}}),/approved connector/)
+  assert.equal((await action('state')).settings.live,false)
+  await action('settings',{settings:{...initial.settings,intervalMinutes:42}})
+  assert.equal((await action('state')).settings.intervalMinutes,42)
   assert.equal(initial.settings.live,false)
   const jobId='demo-1'
   assert.ok(initial.jobs.some(j=>j.id===jobId))
@@ -75,8 +82,9 @@ try {
   }
   const input=page.locator('#job-search-input')
   await input.fill('TypeScript')
+  const searched=page.waitForResponse(r=>r.url().endsWith('/api/board') && r.request().postDataJSON()?.action==='search',{timeout:5000})
   await input.press('Enter')
-  await page.waitForResponse(r=>r.url().endsWith('/api/board') && r.request().postDataJSON()?.action==='search',{timeout:5000}).catch(()=>{})
+  assert.ok((await searched).ok())
   await trigger.focus()
   await preview.waitFor({timeout:3000})
   const scroll=await page.evaluate(()=>window.scrollY)
@@ -117,9 +125,16 @@ try {
   assert.ok(first[0].receipt)
   run('runner.ts','--once')
   const second=await read()
+  assert.equal((await action('state')).settings.live,false)
   assert.equal(second.length,1)
   assert.deepEqual(second[0].receipt,first[0].receipt)
-  console.log('Dry run, tab close, restart and receipt checks passed')
+  const manual={...initial.jobs[0],id:'manual-1',company:'Elm Press',source:'manual'}
+  await action('manual',{job:manual,status:'Applied',date:new Date().toISOString()})
+  await action('correct',{id:manual.id,status:'interview'})
+  const tracked=(await action('state')).applications.find(a=>a.id===manual.id)
+  assert.ok(tracked.events.length>=2)
+  assert.equal(tracked.status,'interview')
+  console.log('Dry run, poll stability, uploads, history, tab close and restart checks passed')
 } finally {
   await browser?.close()
   await stop(worker)
