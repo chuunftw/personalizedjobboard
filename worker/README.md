@@ -13,6 +13,7 @@ This module implements the durable SQLite worker library (`worker/`) and read-on
 - `correct(db, id, status, opts?)` — Applies an explicit manual status/outcome correction and updates any active `uncertain` attempt ledger row.
 - `resolve(db, id, value?, opts?)` — Resolves attention items (`reconcile_submission`, `manual_handoff`, `resolve_conflict`, `review_match`, `review_unmatched`, `deadline`, `needs_answers`, `apply_failed`, `retry_exhausted`).
 - `sync(db, opts?)` — Runs bounded-lookback Gmail alert sync (or processes injected fixture alerts) through the deterministic matcher and returns sanitized `Alert[]` in memory only.
+- `syncLeads(db, opts?)` — Same sync path for manual sync callers that need to import job-alert leads: returns only transient `leadAlerts` (`Alert[]`), keeps tracked status updates processed, and throws a safe sanitized error on failure.
 - `disconnect(db, env?)` — Deletes encrypted OAuth tokens and pending OAuth states and marks Gmail disconnected.
 
 ## Connector Model

@@ -344,33 +344,43 @@ function stripHtml(html:string):string{
  return html
   .replace(/<style[\s\S]*?<\/style>/gi,' ')
   .replace(/<script[\s\S]*?<\/script>/gi,' ')
+  .replace(/<a\b[^>]*href=["'](https?:\/\/[^"'<>]+)["'][^>]*>([\s\S]*?)<\/a>/gi,(_m,href:string,inner:string)=>{
+   const text=inner.replace(/<[^>]+>/g,' ').replace(/\s+/g,' ').trim()
+   const cleanHref=href.replace(/&amp;/gi,'&').trim()
+   if(!text) return ` ${cleanHref} `
+   if(text.includes(cleanHref)) return ` ${text} `
+   return ` ${text} (${cleanHref}) `
+  })
   .replace(/<[^>]+>/g,' ')
+  .replace(/&amp;/gi,'&')
   .replace(/\s+/g,' ')
   .trim()
 }
 
-function extractBody(payload?:GmailMessagePayload):string{
- if(!payload) return ''
+function collectBodyParts(payload:GmailMessagePayload|undefined,out:{plain:string[];html:string[]}):void{
+ if(!payload) return
  if(payload.mimeType==='text/plain'&&payload.body?.data){
-  return decodeBase64Url(payload.body.data)
+  out.plain.push(decodeBase64Url(payload.body.data))
+ }else if(payload.mimeType==='text/html'&&payload.body?.data){
+  out.html.push(stripHtml(decodeBase64Url(payload.body.data)))
  }
  if(payload.parts){
   for(const part of payload.parts){
-   if(part.mimeType==='text/plain'&&part.body?.data){
-    return decodeBase64Url(part.body.data)
-   }
-  }
-  for(const part of payload.parts){
-   const nested=extractBody(part)
-   if(nested) return nested
+   collectBodyParts(part,out)
   }
  }
- if(payload.mimeType==='text/html'&&payload.body?.data){
-  return stripHtml(decodeBase64Url(payload.body.data))
- }
- if(payload.body?.data){
-  return decodeBase64Url(payload.body.data)
- }
+}
+
+function extractBody(payload?:GmailMessagePayload):string{
+ if(!payload) return ''
+ const out={plain:[] as string[],html:[] as string[]}
+ collectBodyParts(payload,out)
+ const plain=out.plain.join('\n').trim()
+ const html=out.html.join('\n').trim()
+ if(plain&&(/https?:\/\//i.test(plain)||!html)) return plain
+ if(html&&plain) return `${plain}\n${html}`
+ if(html) return html
+ if(payload.body?.data) return decodeBase64Url(payload.body.data)
  return ''
 }
 

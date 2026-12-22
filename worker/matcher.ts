@@ -216,7 +216,7 @@ export function safeGmailUrl(threadId?:string):string|undefined{
 }
 
 const APP_STATUS_SUBJECT=/\b(your\s+application|application\s+(?:received|viewed|submitted|status|update)|indeed\s+application:|viewed\s+your\s+application|thank(?:s|\s+you)\s+for\s+applying|interview|assessment|coding\s+challenge|take[- ]home|offer\s+(?:of|letter|:)|job\s+offer|not\s+moving\s+forward|regret\s+to\s+inform|withdrew|withdrawn)\b/i
-const JOB_AD_SUBJECT=/\b(\d+\s+new\s+.*jobs?|new\s+jobs?\s+(?:matching|in|for|posted)|jobs?\s+(?:matching|you\s+may\s+be\s+interested|you\s+might\s+like|for\s+you)|job\s+alert\s*[:\-]|recommended\s+jobs?|top\s+job\s+picks|daily\s+job\s+digest|weekly\s+job\s+digest|similar\s+jobs?|new\s+job\s+postings?|featured\s+jobs?|hiring\s+now)\b/i
+const JOB_AD_SUBJECT=/\b(?:\d+\s+new\s+.*jobs?|new\s+jobs?\s+(?:matching|in|for|posted)|jobs?\s+(?:matching|you\s+may\s+be\s+interested|you\s+might\s+like|for\s+you)|job\s+alerts?|recommended\s+jobs?|top\s+job\s+picks|daily\s+job\s+digest|weekly\s+job\s+digest|similar\s+jobs?|new\s+job\s+postings?|featured\s+jobs?|hiring\s+now)\b/i
 const JOB_AD_BODY=/\b(view\s+all\s+jobs|see\s+more\s+jobs|unsubscribe\s+from\s+(?:this\s+)?job\s+alert|manage\s+(?:your\s+)?job\s+alerts?|new\s+jobs?\s+matching\s+your\s+search|jobs?\s+recommended\s+for\s+you|similar\s+jobs?\s+you\s+might\s+like)\b/i
 
 function isJobLeadSubject(subject:string):boolean{

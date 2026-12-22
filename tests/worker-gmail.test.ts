@@ -11,6 +11,7 @@ import {
  resolve,
  state,
  sync,
+ syncLeads,
 } from '../worker/index'
 import {
  buildGmailQuery,
@@ -412,5 +413,172 @@ test('pure job advertisement alerts from LinkedIn and Indeed create zero attenti
   const res=await sync(db,{alerts:ads,now:'2026-12-20T12:00:00.000Z'})
   assert.equal(res.length,0)
   assert.equal(state(db).attention.length,0)
+ }finally{db.close()}
+})
+
+test('manual syncLeads returns only new job-alert leads, updates tracked apps, deduplicates, and throws safe error on failure',async()=>{
+ const db=openStore(':memory:')
+ try{
+  manual(db,makeJob('j-sync-lead','Willow Labs','Platform Intern'),'applied','2026-12-10T10:00:00.000Z')
+  const mixed:Alert[]=[
+   {
+    id:'lead-manual-1',
+    from:'jobalerts-noreply@linkedin.com',
+    subject:'Job alert: Platform Intern — 3 new jobs',
+    body:'New jobs matching your search. View all jobs on LinkedIn.',
+    date:'2026-12-12T09:00:00.000Z',
+   },
+   {
+    id:'status-manual-1',
+    from:'jobs-noreply@linkedin.com',
+    subject:'Your application to Platform Intern at Willow Labs',
+    body:'Thank you for applying. We received your application.',
+    date:'2026-12-12T10:00:00.000Z',
+   },
+  ]
+
+  // syncLeads returns ONLY job-alert leads while still applying tracked status updates.
+  const leads=await syncLeads(db,{alerts:mixed,now:'2026-12-20T12:00:00.000Z'})
+  assert.equal(leads.length,1)
+  assert.equal(leads[0].id,'lead-manual-1')
+  assert.equal(state(db).applications.find(a=>a.id==='j-sync-lead')?.status,'received')
+  assert.equal(state(db).attention.length,0)
+
+  // Re-running syncLeads deduplicates cleanly.
+  const again=await syncLeads(db,{alerts:mixed,now:'2026-12-20T12:01:00.000Z'})
+  assert.equal(again.length,0)
+
+  // Raw lead body never persisted to SQLite.
+  for(const tbl of ['records','worker_alert_dedup','worker_attention_meta','worker_app_meta','gmail_auth']){
+   const dump=JSON.stringify(db.prepare(`SELECT * FROM ${tbl}`).all())
+   assert.ok(!dump.includes('View all jobs on LinkedIn'),`Raw lead leaked in ${tbl}`)
+  }
+
+  // Failure throws safe sanitized error and records lastError.
+  await assert.rejects(
+   syncLeads(db,{
+    client:{fetchAlerts:async()=>{throw new Error('synthetic gmail failure')}},
+    now:'2026-12-20T12:02:00.000Z',
+   }),
+   /synthetic gmail failure/,
+  )
+  assert.match(state(db).gmail.lastError||'',/synthetic gmail failure/)
+
+  // sync() remains preserved for tracked updates (returns sanitized status alert, not raw leads).
+  const tracked=await sync(db,{
+   alerts:[
+    {
+     id:'lead-manual-2',
+     from:'alert@indeed.com',
+     subject:'5 new Data Intern jobs',
+     body:'See more jobs recommended for you.',
+     date:'2026-12-13T09:00:00.000Z',
+    },
+    {
+     id:'status-manual-2',
+     from:'jobs-noreply@indeed.com',
+     subject:'Interview: Platform Intern at Willow Labs',
+     body:'We would like to schedule an interview.',
+     date:'2026-12-13T10:00:00.000Z',
+    },
+   ],
+   now:'2026-12-20T12:03:00.000Z',
+  })
+  assert.equal(tracked.length,1)
+  assert.equal(tracked[0].body,'')
+  assert.equal(state(db).applications.find(a=>a.id==='j-sync-lead')?.status,'interview')
+ }finally{db.close()}
+})
+
+test('job alert subjects forward as leads while app updates keep precedence and Gmail HTML links are preserved transiently',async()=>{
+ const db=openStore(':memory:')
+ const env=makeEnv()
+ try{
+  put(db,'config','settings',{...defaults,label:'Careers',lookbackDays:7})
+  manual(db,makeJob('j-app-prec','Willow Labs','Software Intern'),'applied','2026-12-10T10:00:00.000Z')
+
+  // 1. Exact subject shapes reported by integration test + application-update precedence check.
+  const leads=await syncLeads(db,{
+   alerts:[
+    {
+     id:'li-for-1',
+     from:'jobalerts-noreply@linkedin.com',
+     subject:'Your LinkedIn job alert for software intern',
+     body:'Software Intern at Example Labs',
+     date:'2026-12-15T09:00:00.000Z',
+    },
+    {
+     id:'in-colon-1',
+     from:'alert@indeed.com',
+     subject:'Indeed Job Alert: Internships',
+     body:'Backend Intern at Northwind',
+     date:'2026-12-15T09:05:00.000Z',
+    },
+    {
+     id:'app-prec-1',
+     from:'jobs-noreply@linkedin.com',
+     subject:'Job alert: Interview update for your application to Software Intern at Willow Labs',
+     body:'We would like to schedule an interview.',
+     date:'2026-12-15T09:10:00.000Z',
+    },
+   ],
+   now:'2026-12-20T12:00:00.000Z',
+  })
+  assert.deepEqual(leads.map(l=>l.id),['li-for-1','in-colon-1'])
+  assert.equal(state(db).applications.find(a=>a.id==='j-app-prec')?.status,'interview')
+  assert.equal(state(db).attention.length,0)
+
+  // 2. Gmail multipart/HTML lead extraction preserves https href links for transient lead parsing.
+  const {url}=createAuthUrl(db,{env,now:()=>new Date('2026-12-20T10:00:00.000Z')})
+  const stParam=new URL(url).searchParams.get('state')!
+  const mockFetch:typeof fetch=async(input)=>{
+   const u=String(input)
+   if(u.includes('oauth2.googleapis.com/token')){
+    return jsonResponse({access_token:'tok-html-test',scope:GMAIL_READONLY_SCOPE,expires_in:3600})
+   }
+   if(u.endsWith('/profile')){
+    return jsonResponse({emailAddress:'candidate@example.org'})
+   }
+   if(u.includes('/messages?')){
+    return jsonResponse({messages:[{id:'m-html-1',threadId:'thr-html-1'}]})
+   }
+   if(u.includes('/messages/m-html-1')){
+    const plainB64=Buffer.from('New software intern roles available today.','utf8').toString('base64url')
+    const htmlB64=Buffer.from(
+     '<div><a href="https://example.org/jobs/999?ref=1&amp;src=alert">Software Intern at Cedar</a></div>',
+     'utf8',
+    ).toString('base64url')
+    return jsonResponse({
+     id:'m-html-1',
+     threadId:'thr-html-1',
+     internalDate:String(new Date('2026-12-20T10:15:00.000Z').getTime()),
+     payload:{
+      mimeType:'multipart/alternative',
+      headers:[
+       {name:'Subject',value:'Your LinkedIn job alert for software intern'},
+       {name:'From',value:'jobalerts-noreply@linkedin.com'},
+      ],
+      parts:[
+       {mimeType:'text/plain',body:{data:plainB64}},
+       {mimeType:'text/html',body:{data:htmlB64}},
+      ],
+     },
+    })
+   }
+   throw new Error(`Unexpected URL: ${u}`)
+  }
+
+  await handleCallback(db,{code:'ok',state:stParam},{env,fetchImpl:mockFetch,now:()=>new Date('2026-12-20T10:00:00.000Z')})
+  const htmlLeads=await syncLeads(db,{env,fetchImpl:mockFetch,now:()=>new Date('2026-12-20T10:20:00.000Z')})
+  assert.equal(htmlLeads.length,1)
+  assert.match(htmlLeads[0].body,/https:\/\/example\.org\/jobs\/999\?ref=1&src=alert/)
+  assert.ok(!htmlLeads[0].body.includes('<a '))
+  assert.equal(state(db).attention.length,0)
+
+  // Raw HTML link never persisted in SQLite.
+  for(const tbl of ['records','worker_alert_dedup','worker_attention_meta','worker_app_meta','gmail_auth']){
+   const dump=JSON.stringify(db.prepare(`SELECT * FROM ${tbl}`).all())
+   assert.ok(!dump.includes('example.org/jobs/999'),`Raw HTML link leaked in ${tbl}`)
+  }
  }finally{db.close()}
 })
