@@ -9,7 +9,7 @@
 
 import type { Fact, Job, Model, Settings } from '../core/types'
 import type { FactSection, StoredMeta } from './facts'
-import { extractTechTerms } from './validate'
+import { canonicalTechLabel, extractTechTerms } from './validate'
 
 export const APPLIED_SKILLS = [
   'resume-tailor',
@@ -323,6 +323,7 @@ export function analyzeAtsEvidence(
   verifiedTailored: TailoredFact[],
   resumeText: string,
   hasTablesOrColumns = false,
+  hasContact = false,
 ): AtsReport {
   const lowerAll = resumeText.toLowerCase()
   const evidence: AtsEvidence[] = []
@@ -389,22 +390,27 @@ export function analyzeAtsEvidence(
   }
 
   if (missing.length > 0) {
-    warnings.push(`Missing verified evidence for JD keywords (not fabricated): ${missing.join(', ')}.`)
+    warnings.push(`Missing verified evidence for JD keywords (not fabricated): ${missing.map(canonicalTechLabel).join(', ')}.`)
+  }
+  if (!hasContact) {
+    warnings.push('Missing verified contact information; add contact details before submitting.')
   }
 
   const formattingChecks = [
     hasTablesOrColumns ? 'FAIL: Tables or columns detected' : 'PASS: Single-column layout with no tables or text boxes',
     'PASS: Standard ATS-recognized section headers',
-    'PASS: Contact information placed in document body (not header/footer)',
+    hasContact
+      ? 'PASS: Contact information placed in document body (not header/footer)'
+      : 'WARN: No verified contact information present in profile; add contact details before submitting',
     'PASS: Selectable text-based PDF and DOCX output',
   ]
 
   return {
     matchScore,
-    evidence,
-    matched,
-    partial,
-    missing,
+    evidence: evidence.map(e => ({ ...e, keyword: canonicalTechLabel(e.keyword) })),
+    matched: matched.map(canonicalTechLabel),
+    partial: partial.map(canonicalTechLabel),
+    missing: missing.map(canonicalTechLabel),
     formattingChecks,
     warnings,
   }
@@ -430,7 +436,7 @@ function normalizeSkillItems(tailored: TailoredFact[], keywords: CategorizedKeyw
       const key = clean.toLowerCase()
       if (seen.has(key)) continue
       seen.add(key)
-      items.push({ label: clean, factId: tf.fact.id, boost: matchedTerms.has(key) ? 10 : 0 })
+      items.push({ label: canonicalTechLabel(clean), factId: tf.fact.id, boost: matchedTerms.has(key) ? 10 : 0 })
     }
   }
 
@@ -439,13 +445,7 @@ function normalizeSkillItems(tailored: TailoredFact[], keywords: CategorizedKeyw
       for (const tech of extractTechTerms(tf.fact.text)) {
         if (seen.has(tech)) continue
         seen.add(tech)
-        const display = tech.replace(/\b[a-z]/g, c => c.toUpperCase())
-          .replace(/\bSql\b/g, 'SQL')
-          .replace(/\bAws\b/g, 'AWS')
-          .replace(/\bGcp\b/g, 'GCP')
-          .replace(/\bApi\b/g, 'API')
-          .replace(/\bCi\/Cd\b/g, 'CI/CD')
-        items.push({ label: display, factId: tf.fact.id, boost: matchedTerms.has(tech) ? 10 : 0 })
+        items.push({ label: canonicalTechLabel(tech), factId: tf.fact.id, boost: matchedTerms.has(tech) ? 10 : 0 })
       }
     }
   }
@@ -457,6 +457,36 @@ function normalizeSkillItems(tailored: TailoredFact[], keywords: CategorizedKeyw
     line: items.map(i => i.label).join(', '),
     factIds: [...new Set(items.map(i => i.factId))],
   }
+}
+
+function normalizeSentenceKey(text: string): string {
+  return text.toLowerCase().replace(/\s+/g, ' ').replace(/[.!?]+$/g, '').trim()
+}
+
+function toCompleteSentence(text: string): string {
+  const trimmed = text.trim()
+  if (!trimmed) return ''
+  // Turn leading past-tense resume fragments into complete first-person sentences without changing facts.
+  const leadingVerb = /^(built|created|developed|designed|implemented|led|managed|maintained|improved|reduced|shipped|automated|analyzed|collaborated|prepared|documented|tracked|wrote|launched|migrated|optimized|tested|deployed)\b/i
+  let sentence = trimmed
+  if (leadingVerb.test(trimmed)) {
+    sentence = `I ${trimmed[0].toLowerCase()}${trimmed.slice(1)}`
+  }
+  if (!/[.!?]$/.test(sentence)) sentence += '.'
+  return sentence
+}
+
+function extractCandidateName(contactLines: TailoredFact[]): string | null {
+  for (const line of contactLines) {
+    const firstPart = line.fact.text.split('|')[0]?.trim() ?? ''
+    if (!firstPart) continue
+    if (firstPart.includes('@') || firstPart.includes('://')) continue
+    if (/^(?:www\.|linkedin\.com|github\.com)/i.test(firstPart)) continue
+    if (/\d{3}[-.\s]\d{3}[-.\s]\d{4}/.test(firstPart)) continue
+    if (firstPart.length < 2 || firstPart.length > 80) continue
+    return firstPart
+  }
+  return null
 }
 
 export function formatResume(
@@ -472,22 +502,31 @@ export function formatResume(
 
   const sections: FormattedSection[] = []
 
-  // Truthful summary derived strictly from top relevant verified facts (no invented metrics/titles).
+  // Truthful summary derived strictly from top relevant verified facts without duplicating body bullets.
   const experiencePool = tailored.filter(t => t.section === 'experience' || t.section === 'projects' || t.section === 'other')
   const topMatchedFacts = experiencePool.filter(t => t.relevance > 0).slice(0, 2)
   const summarySource = topMatchedFacts.length > 0 ? topMatchedFacts : experiencePool.slice(0, 1)
   if (summarySource.length > 0) {
-    const first = summarySource[0]
-    const verifiedTech = extractTechTerms(summarySource.map(s => s.fact.text).join(' '))
-    const summaryText =
-      verifiedTech.length > 0
-        ? `Verified experience includes ${verifiedTech.slice(0, 5).join(', ')}. ${first.fact.text}`
-        : first.fact.text
-    sections.push({
-      heading: 'PROFESSIONAL SUMMARY',
-      kind: 'summary',
-      lines: [{ text: summaryText, factIds: summarySource.map(s => s.fact.id) }],
-    })
+    const verifiedTech = extractTechTerms(summarySource.map(s => s.fact.text).join(' ')).map(canonicalTechLabel)
+    if (verifiedTech.length > 0) {
+      sections.push({
+        heading: 'PROFESSIONAL SUMMARY',
+        kind: 'summary',
+        lines: [{
+          text: `Verified experience includes ${verifiedTech.slice(0, 5).join(', ')}.`,
+          factIds: summarySource.map(s => s.fact.id),
+        }],
+      })
+    } else if (experiencePool.length > 1) {
+      sections.push({
+        heading: 'PROFESSIONAL SUMMARY',
+        kind: 'summary',
+        lines: [{
+          text: toCompleteSentence(summarySource[0].fact.text),
+          factIds: [summarySource[0].fact.id],
+        }],
+      })
+    }
   }
 
   // Skills section (reordered with JD-matched verified skills first).
@@ -564,7 +603,7 @@ export type CoverLetterDraft = {
 export function buildCoverLetter(
   job: Job,
   tailored: TailoredFact[],
-  ats: AtsReport,
+  _ats: AtsReport,
   settings: Settings,
 ): CoverLetterDraft {
   const required = Boolean(job.coverRequired)
@@ -582,73 +621,48 @@ export function buildCoverLetter(
 
   const contactLines = tailored.filter(t => t.section === 'contact')
   const evidencePool = tailored.filter(t => t.section === 'experience' || t.section === 'projects' || t.section === 'other')
+  if (evidencePool.length === 0) {
+    return { include: false, reason: 'no-verified-claims', paragraphs: [] }
+  }
+
   const top1 = evidencePool[0]
   const top2 = evidencePool[1]
-
   const paragraphs: Array<{ text: string; factIds: string[]; section: string }> = []
+  const seenLines = new Set<string>()
+
+  const pushUnique = (text: string, factIds: string[], section: string) => {
+    const trimmed = text.trim()
+    if (!trimmed) return
+    const key = normalizeSentenceKey(trimmed)
+    if (seenLines.has(key)) return
+    seenLines.add(key)
+    paragraphs.push({ text: trimmed, factIds, section })
+  }
 
   // Greeting
-  paragraphs.push({
-    text: `Dear ${job.company} Hiring Team,`,
-    factIds: [],
-    section: 'header',
-  })
+  pushUnique(`Dear ${job.company} Hiring Team,`, [], 'header')
 
-  // Opening hook (no "I am writing to apply", connects directly to role & verified match)
-  if (top1) {
-    const matchedHint = top1.matchedTerms.slice(0, 3).join(', ')
-    const openingText = matchedHint
-      ? `This opening at ${job.company} focuses on ${matchedHint}, which matches my verified background.`
-      : `This opening at ${job.company} connects directly with work I have already shipped.`
-    paragraphs.push({
-      text: openingText,
-      factIds: [top1.fact.id],
-      section: 'cover-letter',
-    })
+  // Body 1: strongest verified achievement written as a complete, non-fragment sentence.
+  pushUnique(toCompleteSentence(top1.fact.text), [top1.fact.id], 'cover-letter')
 
-    // Body 1: strongest verified achievement
-    paragraphs.push({
-      text: top1.fact.text,
-      factIds: [top1.fact.id],
-      section: 'cover-letter',
-    })
-  } else {
-    paragraphs.push({
-      text: `${job.company}'s ${job.title} role matches my verified profile focus.`,
-      factIds: [],
-      section: 'header',
-    })
-  }
-
-  // Body 2: additional verified value (+ honest mention of missing items if any, never invented experience)
+  // Body 2: second verified achievement if distinct.
   if (top2) {
-    paragraphs.push({
-      text: top2.fact.text,
-      factIds: [top2.fact.id],
-      section: 'cover-letter',
-    })
-  } else if (ats.matched.length > 0 && top1) {
-    paragraphs.push({
-      text: `Across my verified notes, the overlap with this posting covers ${ats.matched.slice(0, 4).join(', ')}.`,
-      factIds: [top1.fact.id],
-      section: 'cover-letter',
-    })
+    pushUnique(toCompleteSentence(top2.fact.text), [top2.fact.id], 'cover-letter')
   }
 
-  // Closing (direct call to action, no "Please find my resume attached" or passive closer)
-  paragraphs.push({
-    text: `I would welcome a conversation about how this experience applies to the ${job.title} team at ${job.company}. Thank you for considering my application.`,
-    factIds: top1 ? [top1.fact.id] : [],
-    section: 'signoff',
-  })
+  // Closing (direct call to action referencing the role, never "role team").
+  pushUnique(
+    `I would welcome a conversation about the ${job.title} role at ${job.company}. Thank you for considering my application.`,
+    [top1.fact.id],
+    'signoff',
+  )
 
-  // Sign-off name if available from first contact line
-  const signOffName = contactLines.length > 0 ? contactLines[0].fact.text.split('|')[0].trim() : ''
-  paragraphs.push({
-    text: signOffName ? `Sincerely,\n${signOffName}` : 'Sincerely,',
-    factIds: contactLines.length > 0 ? [contactLines[0].fact.id] : [],
-    section: 'signoff',
-  })
+  // Only add a sign-off when a verified candidate name is actually present (no dangling "Sincerely,").
+  const signOffName = extractCandidateName(contactLines)
+  if (signOffName) {
+    const nameFactId = contactLines[0]?.fact.id
+    pushUnique(`Sincerely,\n${signOffName}`, nameFactId ? [nameFactId] : [], 'signoff')
+  }
 
   return { include: true, reason, paragraphs }
 }

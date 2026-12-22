@@ -24,6 +24,27 @@ export type ValidationResult = {
 
 const NUMBER_TOKEN_RE = /\$?\d+(?:[.,]\d+)*(?:%|K|M|B|\+)?/gi
 
+// Canonical capitalization for technical / industry keywords.
+const CANONICAL_TECH_TERMS = [
+  'TypeScript', 'JavaScript', 'Python', 'Java', 'Go', 'Golang', 'Rust', 'C++', 'C#', 'Ruby', 'PHP', 'Swift', 'Kotlin',
+  'SQL', 'PostgreSQL', 'MySQL', 'SQLite', 'MongoDB', 'Redis', 'GraphQL', 'REST', 'gRPC',
+  'React', 'Next.js', 'Vue', 'Angular', 'Svelte', 'Node.js', 'Deno', 'Django', 'Flask', 'FastAPI', 'Spring', 'Express',
+  'AWS', 'GCP', 'Azure', 'Docker', 'Kubernetes', 'Terraform', 'Ansible', 'Jenkins', 'GitHub Actions', 'CI/CD',
+  'Kafka', 'RabbitMQ', 'Spark', 'Airflow', 'Snowflake', 'BigQuery', 'Tableau', 'Looker', 'Power BI',
+  'Salesforce', 'HubSpot', 'Jira', 'Figma', 'Pandas', 'NumPy', 'PyTorch', 'TensorFlow', 'Scikit-learn',
+  'Linux', 'Git', 'Agile', 'Scrum', 'PMP', 'CPA', 'CFA', 'HIPAA', 'SOC 2', 'GDPR', 'OSHA', 'Six Sigma', 'Kanban',
+  'HTML', 'CSS', 'Tailwind', 'Playwright', 'Jest', 'Vitest', 'Cypress',
+] as const
+
+const CANONICAL_TECH_MAP = new Map<string, string>(
+  CANONICAL_TECH_TERMS.map(term => [term.toLowerCase().replace(/\s+/g, ' '), term]),
+)
+
+export function canonicalTechLabel(term: string): string {
+  const key = term.trim().toLowerCase().replace(/\s+/g, ' ')
+  return CANONICAL_TECH_MAP.get(key) ?? term.trim()
+}
+
 // Common technical / industry keyword patterns that should never appear invented in a candidate claim.
 const TECH_TERM_RE =
   /\b(?:TypeScript|JavaScript|Python|Java|Go|Golang|Rust|C\+\+|C#|Ruby|PHP|Swift|Kotlin|SQL|PostgreSQL|MySQL|SQLite|MongoDB|Redis|GraphQL|REST|gRPC|React|Next\.js|Vue|Angular|Svelte|Node\.js|Deno|Django|Flask|FastAPI|Spring|Express|AWS|GCP|Azure|Docker|Kubernetes|Terraform|Ansible|Jenkins|GitHub\s+Actions|CI\/CD|Kafka|RabbitMQ|Spark|Airflow|Snowflake|BigQuery|Tableau|Looker|Power\s*BI|Salesforce|HubSpot|Jira|Figma|Pandas|NumPy|PyTorch|TensorFlow|Scikit-learn|Linux|Git|Agile|Scrum|PMP|CPA|CFA|HIPAA|SOC\s*2|GDPR|OSHA|Six\s+Sigma|Kanban|HTML|CSS|Tailwind|Playwright|Jest|Vitest|Cypress)\b/gi
@@ -32,6 +53,8 @@ const DATE_YEAR_RE = /\b(19\d{2}|20\d{2})\b/g
 
 function tokenizeContent(text: string): string[] {
   const stop = new Set([
+    'my', 'me', 'we', 'us', 'at', 'on', 'in', 'to', 'of', 'by', 'as', 'is', 'it',
+    'or', 'an', 'be', 'do', 'so', 'up', 'no', 'if',
     'the', 'and', 'for', 'with', 'that', 'this', 'from', 'into', 'your', 'our',
     'have', 'has', 'had', 'are', 'was', 'were', 'been', 'will', 'would', 'can',
     'could', 'about', 'across', 'also', 'more', 'most', 'very', 'well', 'such',

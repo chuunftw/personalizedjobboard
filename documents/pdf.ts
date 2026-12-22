@@ -514,24 +514,60 @@ export async function verifyPdfExtractionOrder(
     return { ok: false, extractedText, missingMarkers: expectedOrderMarkers, outOfOrder: true }
   }
 
-  const normalized = extractedText.toLowerCase().replace(/\s+/g, ' ')
+  const lines = extractedText
+    .split(/\r?\n/)
+    .map(l => l.trim().toLowerCase().replace(/\s+/g, ' '))
+    .filter(Boolean)
+  const normalized = lines.join(' ')
+
+  // Precompute character start offsets for each line so line matches and substring matches share one cursor.
+  const lineStarts: number[] = []
+  let offset = 0
+  for (const line of lines) {
+    lineStarts.push(offset)
+    offset += line.length + 1
+  }
+
   const missingMarkers: string[] = []
-  let lastIndex = -1
+  let lineCursor = 0
+  let charCursor = 0
   let outOfOrder = false
 
   for (const marker of expectedOrderMarkers) {
     const normMarker = normalizePdfText(marker).toLowerCase().replace(/\s+/g, ' ').trim()
     if (!normMarker) continue
-    const idx = normalized.indexOf(normMarker)
-    if (idx === -1) {
-      missingMarkers.push(marker)
+
+    // Prefer exact standalone line matches first (prevents heading "PROJECTS" matching "student projects." in prose).
+    const exactLineAfter = lines.findIndex((line, i) => i >= lineCursor && line === normMarker)
+    if (exactLineAfter !== -1) {
+      lineCursor = exactLineAfter + 1
+      charCursor = lineStarts[exactLineAfter] + lines[exactLineAfter].length
       continue
     }
-    if (idx < lastIndex) {
+
+    const exactLineBefore = lines.findIndex((line, i) => i < lineCursor && line === normMarker)
+    if (exactLineBefore !== -1) {
       outOfOrder = true
-    } else {
-      lastIndex = idx
+      continue
     }
+
+    // Fallback: sequential substring match starting at the current cursor (handles wrapped multi-line paragraphs).
+    const subAfter = normalized.indexOf(normMarker, charCursor)
+    if (subAfter !== -1) {
+      charCursor = subAfter + normMarker.length
+      while (lineCursor < lines.length && lineStarts[lineCursor] + lines[lineCursor].length < charCursor) {
+        lineCursor++
+      }
+      continue
+    }
+
+    const subBefore = normalized.indexOf(normMarker)
+    if (subBefore !== -1) {
+      outOfOrder = true
+      continue
+    }
+
+    missingMarkers.push(marker)
   }
 
   return {
