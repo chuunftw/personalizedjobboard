@@ -1,7 +1,7 @@
 'use client'
 
 import { useEffect, useRef, useState } from 'react'
-import { defaults, type Filters, type Settings } from '../core/types'
+import { defaults, type Settings } from '../core/types'
 import { WorkerStatusBadge } from './app-shell'
 import { useBoard } from './board-context'
 import {
@@ -13,6 +13,7 @@ import {
 } from './format'
 import { AlertIcon, MailIcon } from './icons'
 import {
+  type BoardFilters,
   CURRENCIES,
   EMPLOYMENT_TYPES,
   EXPERIENCE_LEVELS,
@@ -23,9 +24,11 @@ import {
   WORK_MODES,
 } from './types'
 
+type SettingsDraft = Omit<Settings, 'filters'> & { filters: BoardFilters }
+
 export function SettingsView() {
   const { state, loading, saveSettings, syncGmail, disconnectGmail } = useBoard()
-  const [draft, setDraft] = useState<Settings>(defaults)
+  const [draft, setDraft] = useState<SettingsDraft>(defaults)
   const [feedsText, setFeedsText] = useState('')
   const [locationsText, setLocationsText] = useState('')
   const [blockedText, setBlockedText] = useState('')
@@ -56,7 +59,7 @@ export function SettingsView() {
     setDraft((prev) => ({ ...prev, ...patch }))
   }
 
-  const updateFilters = (patch: Partial<Filters>) => {
+  const updateFilters = (patch: Partial<BoardFilters>) => {
     setDirty(true)
     setDraft((prev) => ({
       ...prev,
@@ -402,6 +405,14 @@ export function SettingsView() {
                 <label className="checkbox-row">
                   <input
                     type="checkbox"
+                    checked={Boolean(draft.filters.exclusivePay)}
+                    onChange={(e) => updateFilters({ exclusivePay: e.target.checked })}
+                  />
+                  <span>Strictly over minimum pay</span>
+                </label>
+                <label className="checkbox-row">
+                  <input
+                    type="checkbox"
                     checked={draft.filters.allowUnknown !== false}
                     onChange={(e) => updateFilters({ allowUnknown: e.target.checked })}
                   />
@@ -480,7 +491,7 @@ export function SettingsView() {
               <div className="toggle-row">
                 <div>
                   <div className="field-label">Pause worker</div>
-                  <div className="field-hint">Stops scans and queued submissions.</div>
+                  <div className="field-hint">Stops scans and queued packets.</div>
                 </div>
                 <label className="checkbox-row">
                   <input
@@ -494,30 +505,35 @@ export function SettingsView() {
 
               <div className="toggle-row">
                 <div>
-                  <div className="field-label">Live submissions (opt in)</div>
-                  <div className="field-hint">Off uses dry-run mode.</div>
+                  <div className="field-label">Live submission</div>
+                  <div className="field-hint">
+                    Unavailable: no approved connector scope exists (and a daily cap above 0 is required). External postings queue packets for manual handoff on the employer form.
+                  </div>
                 </div>
                 <label className="checkbox-row">
                   <input
                     type="checkbox"
                     checked={draft.live}
-                    onChange={(e) => update({ live: e.target.checked })}
+                    disabled={!draft.live}
+                    onChange={(e) => {
+                      if (!e.target.checked) update({ live: false })
+                    }}
                   />
-                  <span>{draft.live ? 'Live' : 'Dry run'}</span>
+                  <span>{draft.live ? 'Handoff only' : 'Dry run'}</span>
                 </label>
               </div>
 
               {draft.live && (
                 <div className="banner warn" role="status" style={{ marginTop: 12, marginBottom: 4 }}>
                   <AlertIcon size={16} />
-                  <span>Live mode enabled. Check your daily cap and verified facts.</span>
+                  <span>No approved live connector exists. Turn this off to return to dry-run mode; external postings always use manual handoff.</span>
                 </div>
               )}
 
               <div className="toggle-row">
                 <div>
-                  <div className="field-label">Auto-apply eligible matches</div>
-                  <div className="field-hint">Enqueues matching roles up to the daily cap.</div>
+                  <div className="field-label">Auto-queue eligible matches</div>
+                  <div className="field-hint">Queues packets for matching roles up to the daily cap.</div>
                 </div>
                 <label className="checkbox-row">
                   <input

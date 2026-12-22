@@ -9,6 +9,7 @@ import {
   filterApplications,
   formatAge,
   formatCountdown,
+  formatMinPayChip,
   formatPay,
   getGmailLink,
   groupAttention,
@@ -139,6 +140,23 @@ test('attention helpers humanize worker machine keys, map review_match IDs, and 
   assert.equal(attentionPlaceholder('reconcile_submission'), 'Select verification result...')
 })
 
+test('formatMinPayChip distinguishes exclusive over vs inclusive min', () => {
+  assert.equal(formatMinPayChip({}), null)
+  assert.equal(formatMinPayChip({ minPay: 0, currency: 'USD', period: 'hour' }), null)
+  assert.equal(
+    formatMinPayChip({ minPay: 30, currency: 'USD', period: 'hour' }),
+    'Min USD 30/hour',
+  )
+  assert.equal(
+    formatMinPayChip({ minPay: 30, currency: 'USD', period: 'hour', exclusivePay: false }),
+    'Min USD 30/hour',
+  )
+  assert.equal(
+    formatMinPayChip({ minPay: 30, currency: 'USD', period: 'hour', exclusivePay: true }),
+    'Over USD 30/hour',
+  )
+})
+
 test('jobsSignature detects job additions and field changes', () => {
   const state = createSyntheticBoardState(Date.parse('2026-12-22T12:00:00.000Z'))
   const sig1 = jobsSignature(state.jobs)
@@ -159,11 +177,11 @@ test('boardClient search sends background:true and interpret:false when requeste
     return new Response(JSON.stringify(result.json), { status: result.status })
   })
 
-  await client.search('remote', { modes: ['Remote'] }, false, { background: true })
+  await client.search('remote', { modes: ['Remote'], minPay: 35, exclusivePay: true }, false, { background: true })
   assert.deepEqual(bodies[0], {
     action: 'search',
     query: 'remote',
-    filters: { modes: ['Remote'] },
+    filters: { modes: ['Remote'], minPay: 35, exclusivePay: true },
     interpret: false,
     background: true,
   })

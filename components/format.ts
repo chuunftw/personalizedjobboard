@@ -1,4 +1,5 @@
-import type { Application, Attention, Filters, Job } from '../core/types'
+import type { Application, Attention, Job } from '../core/types'
+import type { BoardFilters } from './types'
 
 export function safeHref(raw?: string | null): string | undefined {
   if (!raw) return undefined
@@ -128,7 +129,15 @@ export function descriptionExcerpt(description?: string, maxLength = 280): strin
   return `${(lastSpace > maxLength * 0.6 ? slice.slice(0, lastSpace) : slice).trim()}...`
 }
 
-export function countActiveFilters(filters: Filters): number {
+export function formatMinPayChip(filters: BoardFilters): string | null {
+  if (typeof filters.minPay !== 'number' || filters.minPay <= 0) return null
+  const prefix = filters.exclusivePay ? 'Over' : 'Min'
+  const currency = filters.currency || 'USD'
+  const suffix = filters.period ? `/${filters.period}` : ''
+  return `${prefix} ${currency} ${filters.minPay}${suffix}`
+}
+
+export function countActiveFilters(filters: BoardFilters): number {
   let count = 0
   if (filters.families?.length) count += filters.families.length
   if (filters.levels?.length) count += filters.levels.length

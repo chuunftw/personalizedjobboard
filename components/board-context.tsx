@@ -9,10 +9,10 @@ import {
   useRef,
   useState,
 } from 'react'
-import { defaults, type Filters, type Job, type Packet, type Profile, type Settings } from '../core/types'
+import { defaults, type Job, type Packet, type Profile, type Settings } from '../core/types'
 import { boardClient, BoardApiError } from './board-api'
 import { jobsSignature } from './format'
-import type { BoardState, ManualApplicationInput, PasteInput, SearchResponse } from './types'
+import type { BoardFilters, BoardState, ManualApplicationInput, PasteInput, SearchResponse } from './types'
 
 export type ToastMessage = {
   id: number
@@ -30,7 +30,7 @@ type BoardContextValue = {
   notify: (text: string, tone?: 'info' | 'error') => void
   reload: () => Promise<BoardState | null>
   saveSettings: (next: Settings) => Promise<boolean>
-  runSearch: (query: string, filters: Filters, interpret: boolean) => Promise<SearchResponse | null>
+  runSearch: (query: string, filters: BoardFilters, interpret: boolean) => Promise<SearchResponse | null>
   pasteJob: (input: PasteInput) => Promise<boolean>
   previewPacket: (jobId: string) => Promise<Packet | null>
   applyToJob: (jobId: string, packetId: string) => Promise<boolean>
@@ -46,8 +46,8 @@ type BoardContextValue = {
   // Preserved Find Jobs session state across sidebar route navigation and polls
   searchQuery: string
   setSearchQuery: (q: string) => void
-  draftFilters: Filters
-  setDraftFilters: (f: Filters) => void
+  draftFilters: BoardFilters
+  setDraftFilters: (f: BoardFilters) => void
   searchResults: Job[] | null
   setSearchResults: (jobs: Job[] | null) => void
   clarifications: string[]
@@ -104,14 +104,14 @@ export function BoardProvider({ children }: { children: React.ReactNode }) {
   const [toasts, setToasts] = useState<ToastMessage[]>([])
   const toastSeq = useRef(1)
   const filtersSeeded = useRef(false)
-  const appliedSearchRef = useRef<{ query: string; filters: Filters } | null>(null)
+  const appliedSearchRef = useRef<{ query: string; filters: BoardFilters } | null>(null)
   const lastJobsSigRef = useRef<string | null>(null)
   const searchInFlightRef = useRef(false)
   const pendingResearchRef = useRef(false)
   const searchSeqRef = useRef(0)
 
   const [searchQuery, setSearchQuery] = useState('')
-  const [draftFilters, setDraftFilters] = useState<Filters>({})
+  const [draftFilters, setDraftFilters] = useState<BoardFilters>({})
   const [searchResults, setSearchResults] = useState<Job[] | null>(null)
   const [clarifications, setClarifications] = useState<string[]>([])
   const [interpretEnabled, setInterpretEnabled] = useState(true)
@@ -231,7 +231,7 @@ export function BoardProvider({ children }: { children: React.ReactNode }) {
   )
 
   const runSearch = useCallback(
-    async (query: string, filters: Filters, interpret: boolean): Promise<SearchResponse | null> => {
+    async (query: string, filters: BoardFilters, interpret: boolean): Promise<SearchResponse | null> => {
       const seq = ++searchSeqRef.current
       searchInFlightRef.current = true
       pendingResearchRef.current = false
@@ -301,7 +301,7 @@ export function BoardProvider({ children }: { children: React.ReactNode }) {
     (jobId: string, packetId: string) =>
       mutate(
         () => boardClient.applyToJob(jobId, packetId),
-        state?.settings.live ? 'Application submitted' : 'Dry-run application queued',
+        state?.settings.live ? 'Packet queued for manual handoff' : 'Dry-run packet queued',
       ),
     [mutate, state?.settings.live],
   )

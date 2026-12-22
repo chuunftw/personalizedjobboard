@@ -24,6 +24,10 @@ export type UsageSummary = {
   [key: string]: unknown
 }
 
+export type BoardFilters = Filters & {
+  exclusivePay?: boolean
+}
+
 export type BoardState = {
   settings: Settings
   profile: Profile
@@ -41,7 +45,7 @@ export type BoardState = {
 
 export type SearchResponse = {
   jobs: Job[]
-  filters: Filters
+  filters: BoardFilters
   clarifications: string[]
 }
 

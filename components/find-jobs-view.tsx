@@ -2,13 +2,14 @@
 
 import Link from 'next/link'
 import { useCallback, useMemo, useState } from 'react'
-import type { Filters, Job, Packet } from '../core/types'
+import type { Job, Packet } from '../core/types'
 import { WorkerStatusBadge } from './app-shell'
 import { useBoard } from './board-context'
 import { DescriptionPopover } from './description-popover'
 import {
   countActiveFilters,
   formatAge,
+  formatMinPayChip,
   formatPay,
   groupAttention,
   humanizeAttentionAction,
@@ -25,6 +26,7 @@ import {
 } from './icons'
 import { PacketDrawer } from './packet-drawer'
 import {
+  type BoardFilters,
   CURRENCIES,
   EMPLOYMENT_TYPES,
   EXPERIENCE_LEVELS,
@@ -35,10 +37,10 @@ import {
 
 type FilterChip = {
   label: string
-  clear: (filters: Filters) => Filters
+  clear: (filters: BoardFilters) => BoardFilters
 }
 
-function buildFilterChips(filters: Filters): FilterChip[] {
+function buildFilterChips(filters: BoardFilters): FilterChip[] {
   const chips: FilterChip[] = []
   for (const family of filters.families ?? []) {
     chips.push({
@@ -76,10 +78,11 @@ function buildFilterChips(filters: Filters): FilterChip[] {
       clear: (f) => ({ ...f, region: '' }),
     })
   }
-  if (typeof filters.minPay === 'number' && filters.minPay > 0) {
+  const payChipLabel = formatMinPayChip(filters)
+  if (payChipLabel) {
     chips.push({
-      label: `Min ${filters.currency || 'USD'} ${filters.minPay}${filters.period ? `/${filters.period}` : ''}`,
-      clear: (f) => ({ ...f, minPay: undefined }),
+      label: payChipLabel,
+      clear: (f) => ({ ...f, minPay: undefined, exclusivePay: false }),
     })
   }
   if (filters.allowUnknown === false) {
@@ -193,7 +196,7 @@ export function FindJobsView() {
   )
 
   const handleSearch = useCallback(
-    async (overrideFilters?: Filters) => {
+    async (overrideFilters?: BoardFilters) => {
       setSearching(true)
       const nextFilters = overrideFilters ?? draftFilters
       try {
@@ -254,7 +257,7 @@ export function FindJobsView() {
     [applyToJob],
   )
 
-  const updateFilter = (patch: Partial<Filters>) => {
+  const updateFilter = (patch: Partial<BoardFilters>) => {
     setDraftFilters({ ...draftFilters, ...patch })
   }
 
@@ -644,6 +647,14 @@ export function FindJobsView() {
 
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
                   <div style={{ display: 'flex', gap: 16, flexWrap: 'wrap' }}>
+                    <label className="checkbox-row">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(draftFilters.exclusivePay)}
+                        onChange={(e) => updateFilter({ exclusivePay: e.target.checked })}
+                      />
+                      <span>Strictly over minimum pay</span>
+                    </label>
                     <label className="checkbox-row">
                       <input
                         type="checkbox"

@@ -226,7 +226,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           </div>
 
           <span className={`mode-pill ${isLive ? 'live' : 'dry'}`}>
-            {isLive ? 'Live submissions' : 'Dry run'}
+            {isLive ? 'Manual handoff' : 'Dry run'}
           </span>
         </div>
       </aside>

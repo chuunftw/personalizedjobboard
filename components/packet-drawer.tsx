@@ -84,7 +84,7 @@ export function PacketDrawer({
         <div className="drawer-body">
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
             <span className={`mode-pill ${liveMode ? 'live' : 'dry'}`}>
-              {liveMode ? 'Live submission' : 'Dry run'}
+              {liveMode ? 'Manual handoff' : 'Dry run'}
             </span>
             <span className="tag">{job.location || 'Location unspecified'}</span>
             {job.mode && <span className="tag">{job.mode}</span>}
@@ -102,6 +102,10 @@ export function PacketDrawer({
             )}
           </div>
 
+          <p className="field-hint" style={{ margin: 0 }}>
+            External postings require manual submission on the employer form. Queuing saves this packet for handoff.
+          </p>
+
           {loading ? (
             <div className="empty-state">
               <p className="empty-title">Preparing packet preview</p>
@@ -117,7 +121,7 @@ export function PacketDrawer({
                 <div className="banner warn" role="status" style={{ marginBottom: 0 }}>
                   <AlertIcon size={16} />
                   <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-                    <strong style={{ fontWeight: 500 }}>Review before submitting</strong>
+                    <strong style={{ fontWeight: 500 }}>Review before queuing</strong>
                     {packet.warnings.map((warning, idx) => (
                       <span key={`${warning}-${idx}`}>{warning}</span>
                     ))}
@@ -219,9 +223,9 @@ export function PacketDrawer({
             {alreadyApplied
               ? 'Already in applications'
               : submitting
-                ? 'Submitting'
+                ? 'Queuing'
                 : liveMode
-                  ? 'Submit application'
+                  ? 'Queue for handoff'
                   : 'Queue dry run'}
           </button>
         </div>

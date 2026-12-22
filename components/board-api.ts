@@ -1,5 +1,5 @@
-import type { Filters, Packet, Profile, Settings } from '../core/types'
-import type { BoardState, ManualApplicationInput, PasteInput, SearchResponse } from './types'
+import type { Packet, Profile, Settings } from '../core/types'
+import type { BoardFilters, BoardState, ManualApplicationInput, PasteInput, SearchResponse } from './types'
 
 export class BoardApiError extends Error {
   status: number
@@ -58,7 +58,7 @@ export function createBoardClient(fetcher: FetchLike = (...args) => fetch(...arg
     },
     search(
       query: string,
-      filters: Filters,
+      filters: BoardFilters,
       interpret: boolean,
       opts?: { background?: boolean },
     ) {
