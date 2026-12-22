@@ -7,7 +7,7 @@ This module implements the durable SQLite worker library (`worker/`) and read-on
 `worker/index.ts` is library-only (no background timers or side effects on import). Astra's runner invokes `tick(db, hooks)` every 10 seconds.
 
 - `enqueue(db, job, packet, opts?)` — Idempotently queues an application in `records` bucket `applications`.
-- `tick(db, hooks, opts?)` — Recovers stale leases, honors `settings.paused`, runs periodic Gmail sync + `hooks.scan(alerts)`, auto-enqueues eligible discovered jobs when `settings.autoApply` is enabled, rechecks eligibility/answers/daily quota, records an atomic unique attempt before send, executes the connector with timeout, handles receipts, uncertain outcomes, manual handoffs, and safe exponential-backoff retries.
+- `tick(db, hooks, opts?)` — Recovers stale scan, Gmail sync, and attempt leases; honors `settings.paused`; runs periodic Gmail sync on its own independent schedule/lease (forwarding pure job-alert leads once to `hooks.alerts` without creating attention items; Gmail outages never stop discovery); runs `hooks.scan([])` independently; auto-enqueues eligible discovered jobs when `settings.autoApply` is enabled (a single failed draft does not block subsequent jobs); rechecks eligibility/answers/daily quota (refreshing the packet via `hooks.draft` when retrying after `needs_answers`); records an atomic unique attempt before send; executes the connector with timeout; and handles receipts, uncertain outcomes, manual handoffs, and safe exponential-backoff retries.
 - `state(db, opts?)` — Returns `{ applications, attention, nextScan, scanning, lastScan?, gmail }`.
 - `manual(db, job, status, date, opts?)` — Records a manual application or status/outcome entry.
 - `correct(db, id, status, opts?)` — Applies an explicit manual status/outcome correction and updates any active `uncertain` attempt ledger row.
@@ -36,7 +36,8 @@ This module implements the durable SQLite worker library (`worker/`) and read-on
   1. `threadId`
   2. Extracted requisition ID (`REQ-...`, `Req #...`, `Job ID: ...`, `[AB-123]`)
   3. Normalized company + role token overlap + timing window (`[-1d, +120d]`)
-- Ambiguous ties create `review_match` attention items; unmatched alerts create `review_unmatched` attention items.
+- Pure job advertisements / digest alerts (LinkedIn/Indeed job-alert leads) are deduped by hash only, create no attention items, and are forwarded transiently in memory once to `hooks.alerts(leads)`.
+- Ambiguous ties create `review_match` attention items; unmatched application-status alerts create `review_unmatched` attention items.
 - Duplicate message hashes and same-day semantic duplicates are ignored.
 - Older events (`eventDate < updated - 5m`) and lower-rank stages never regress status or overwrite outcomes.
 - Pipeline stage (`status`) and final `outcome` (`offer`, `rejected`, `withdrawn`) are stored separately. Newer conflicting outcomes create `resolve_conflict` attention items.
@@ -52,7 +53,7 @@ This module implements the durable SQLite worker library (`worker/`) and read-on
 | `GMAIL_REDIRECT_URI` | For OAuth | Callback URL, e.g. `http://127.0.0.1:3000/api/gmail/callback` |
 | `GMAIL_EXPECTED_EMAIL` | For OAuth | Required allowlisted Gmail address; callback fails closed on mismatch |
 | `GMAIL_TOKEN_KEY` | For OAuth | 32-byte key (64 hex chars or base64) used for AES-256-GCM token encryption at rest |
-| `GMAIL_LABEL` | Optional | Default Gmail label filter (overridden by `settings.label` when set) |
+| `GMAIL_LABEL` | Optional | Default Gmail label filter (overridden by `settings.label` when set). A nonempty label is required before any real OAuth Gmail fetch; mailbox-wide sync is disabled. |
 | `GMAIL_LOOKBACK_DAYS` | Optional | Default lookback window clamped to `1..90` days (overridden by `settings.lookbackDays`) |
 
 Scope is strictly limited to `https://www.googleapis.com/auth/gmail.readonly`. Any token response granting broader send/modify/compose scopes is rejected before storage.

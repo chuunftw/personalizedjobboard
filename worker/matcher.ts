@@ -12,6 +12,7 @@ export type ParsedAlert={
  hash:string
  source:AlertSource
  event:AlertEvent
+ isJobLead:boolean
  company?:string
  role?:string
  requisitionId?:string
@@ -214,15 +215,31 @@ export function safeGmailUrl(threadId?:string):string|undefined{
  return `https://mail.google.com/mail/u/0/#inbox/${threadId}`
 }
 
+const APP_STATUS_SUBJECT=/\b(your\s+application|application\s+(?:received|viewed|submitted|status|update)|indeed\s+application:|viewed\s+your\s+application|thank(?:s|\s+you)\s+for\s+applying|interview|assessment|coding\s+challenge|take[- ]home|offer\s+(?:of|letter|:)|job\s+offer|not\s+moving\s+forward|regret\s+to\s+inform|withdrew|withdrawn)\b/i
+const JOB_AD_SUBJECT=/\b(\d+\s+new\s+.*jobs?|new\s+jobs?\s+(?:matching|in|for|posted)|jobs?\s+(?:matching|you\s+may\s+be\s+interested|you\s+might\s+like|for\s+you)|job\s+alert\s*[:\-]|recommended\s+jobs?|top\s+job\s+picks|daily\s+job\s+digest|weekly\s+job\s+digest|similar\s+jobs?|new\s+job\s+postings?|featured\s+jobs?|hiring\s+now)\b/i
+const JOB_AD_BODY=/\b(view\s+all\s+jobs|see\s+more\s+jobs|unsubscribe\s+from\s+(?:this\s+)?job\s+alert|manage\s+(?:your\s+)?job\s+alerts?|new\s+jobs?\s+matching\s+your\s+search|jobs?\s+recommended\s+for\s+you|similar\s+jobs?\s+you\s+might\s+like)\b/i
+
+function isJobLeadSubject(subject:string):boolean{
+ return JOB_AD_SUBJECT.test(subject)&&!APP_STATUS_SUBJECT.test(subject)
+}
+
+function isJobLeadBody(subject:string,body:string,event:AlertEvent):boolean{
+ return event==='unknown'&&!APP_STATUS_SUBJECT.test(subject)&&JOB_AD_BODY.test(body)
+}
+
 export function parseAlert(alert:Alert):ParsedAlert{
  const source=detectSource(alert.from||'',alert.subject||'')
- const event=detectEvent(alert.subject||'',alert.body||'')
+ const subject=alert.subject||''
+ const body=alert.body||''
+ const leadFromSubject=isJobLeadSubject(subject)
+ const event:AlertEvent=leadFromSubject?'unknown':detectEvent(subject,body)
+ const isJobLead=leadFromSubject||isJobLeadBody(subject,body,event)
  const dateObj=new Date(alert.date||Date.now())
  const date=Number.isNaN(dateObj.getTime())?new Date().toISOString():dateObj.toISOString()
- const combined=`${alert.subject||''}\n${alert.body||''}`
- const requisitionId=extractRequisitionId(combined)
- const {company,role}=extractRoleAndCompany(alert.subject||'',alert.body||'',source)
- const due=extractDeadline(combined,date)
+ const combined=`${subject}\n${body}`
+ const requisitionId=isJobLead?undefined:extractRequisitionId(combined)
+ const {company,role}=isJobLead?{company:undefined,role:undefined}:extractRoleAndCompany(subject,body,source)
+ const due=isJobLead?undefined:extractDeadline(combined,date)
  const hash=sha256Hex(`${source}|${alert.id||''}|${alert.threadId||''}`)
  const threadId=alert.threadId&&/^[a-zA-Z0-9_-]{1,128}$/.test(alert.threadId)?alert.threadId:undefined
  return {
@@ -230,6 +247,7 @@ export function parseAlert(alert:Alert):ParsedAlert{
   hash,
   source,
   event,
+  isJobLead,
   company,
   role,
   requisitionId,
@@ -407,7 +425,9 @@ export type AlertProcessResult={
  conflicts:number
  deadlines:number
  regressedSkipped:number
+ jobLeads:number
  processedAlerts:Alert[]
+ leadAlerts:Alert[]
 }
 
 function toSanitizedAlert(parsed:ParsedAlert):Alert{
@@ -432,19 +452,38 @@ export function processAlerts(db:DB,alerts:Alert[],nowIso=new Date().toISOString
   conflicts:0,
   deadlines:0,
   regressedSkipped:0,
+  jobLeads:0,
   processedAlerts:[],
+  leadAlerts:[],
  }
  if(alerts.length===0) return result
 
  withImmediateTx(db,()=>{
+  // Keep raw alerts strictly in memory during this call for job-lead forwarding only; never persist them.
+  const transientByHash=new Map<string,Alert>()
   // Process chronologically so older events never race ahead of newer ones in the same batch.
-  const parsedList=alerts.map(parseAlert).sort((a,b)=>a.date.localeCompare(b.date))
+  const parsedList=alerts.map(a=>{
+   const parsed=parseAlert(a)
+   transientByHash.set(parsed.hash,a)
+   return parsed
+  }).sort((a,b)=>a.date.localeCompare(b.date))
 
   for(const parsed of parsedList){
    // 1. Exact message dedup (hash only; raw email never persisted)
    const seen=db.prepare('SELECT 1 FROM worker_alert_dedup WHERE alert_hash=?').get(parsed.hash)
    if(seen){
     result.deduplicated++
+    continue
+   }
+
+   // Pure job advertisement / digest leads: dedup by hash only, create NO attention items, forward transiently to hooks.alerts.
+   if(parsed.isJobLead){
+    db.prepare('INSERT INTO worker_alert_dedup(alert_hash,semantic_key,source,event,app_id,event_at,processed_at) VALUES(?,?,?,?,?,?,?)')
+     .run(parsed.hash,null,parsed.source,'job_lead',null,parsed.date,nowIso)
+    const rawLead=transientByHash.get(parsed.hash)
+    if(rawLead) result.leadAlerts.push(rawLead)
+    result.jobLeads++
+    result.processed++
     continue
    }
 
