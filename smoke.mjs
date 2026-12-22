@@ -1,0 +1,127 @@
+// Exercise the production server and worker in a fresh, synthetic home.
+import {mkdtempSync} from 'node:fs'
+import {tmpdir} from 'node:os'
+import {join} from 'node:path'
+import {spawn,execFileSync} from 'node:child_process'
+import {once} from 'node:events'
+import assert from 'node:assert/strict'
+import {chromium} from 'playwright'
+
+const env={...process.env,BOARD_HOME:mkdtempSync(join(tmpdir(),'board-smoke-')),NEXT_TELEMETRY_DISABLED:'1'}
+for(const key of Object.keys(env)) if(/^(OPENAI_|GEMINI_|GMAIL_|GOOGLE_)/.test(key)) delete env[key]
+const run=(...args)=>execFileSync(process.execPath,['--import','tsx',...args],{env,stdio:'inherit'})
+const launch=(...args)=>spawn(process.execPath,args,{env,stdio:'inherit',windowsHide:true})
+async function stop(child){
+  if(!child || child.exitCode!==null || child.signalCode) return
+  const done=once(child,'exit')
+  child.kill()
+  await done
+}
+const origin='http://127.0.0.1:3189'
+async function action(action,fields={}){
+  const response=await fetch(origin+'/api/board',{method:'POST',headers:{origin,'content-type':'application/json'},body:JSON.stringify({action,...fields})})
+  const data=await response.json()
+  assert.ok(response.ok && !data.error,data.error)
+  return data
+}
+run('sample.ts')
+let browser,worker
+const server=launch('-r','./env.cjs','node_modules/next/dist/bin/next','start','-H','127.0.0.1','-p','3189')
+try {
+  for(let i=0;i<60;i++){
+    if(server.exitCode!==null) throw Error('Server failed')
+    try {if((await fetch(origin)).ok) break} catch {}
+    await new Promise(resolve=>setTimeout(resolve,500))
+  }
+  const initial=await action('state')
+  assert.equal(initial.settings.live,false)
+  const jobId='demo-1'
+  assert.ok(initial.jobs.some(j=>j.id===jobId))
+  browser=await chromium.launch({channel:process.env.BOARD_BROWSER||'chrome'})
+  const page=await browser.newPage()
+  const errors=[]
+  page.on('pageerror',e=>errors.push(e.message))
+  await page.goto(origin)
+  await page.getByText('Willow Labs',{exact:false}).first().waitFor()
+  worker=launch('--import','tsx','runner.ts')
+  const trigger=page.getByRole('button',{name:/Published description for Software engineering intern/i})
+  await trigger.hover()
+  const preview=page.getByRole('dialog',{name:'Published description'})
+  await preview.waitFor()
+  assert.match(await preview.innerText(),/TypeScript/)
+  await trigger.focus()
+  await page.keyboard.press('Escape')
+  await preview.waitFor({state:'hidden',timeout:3000})
+  await page.mouse.move(0,0)
+  await page.keyboard.press('Tab')
+  await page.keyboard.press('Shift+Tab')
+  await preview.waitFor({timeout:3000})
+  await page.keyboard.press('Escape')
+  const mobile=await browser.newPage({hasTouch:true,viewport:{width:390,height:844}})
+  await mobile.goto(origin)
+  await mobile.getByRole('button',{name:/Published description for Software engineering intern/i}).tap()
+  await mobile.getByRole('dialog',{name:'Published description'}).waitFor({timeout:3000})
+  await mobile.close()
+  if(process.env.BOARD_SCREENSHOTS){
+    for(const route of ['applications','attention','profile','settings','']){
+      await page.goto(origin+'/'+route)
+      await page.waitForLoadState('networkidle')
+      await page.screenshot({path:join(tmpdir(),'board-'+(route||'find')+'.png')})
+      await page.setViewportSize({width:390,height:844})
+      await page.waitForTimeout(400)
+      await page.screenshot({path:join(tmpdir(),'board-mobile-'+(route||'find')+'.png')})
+      await page.setViewportSize({width:1280,height:800})
+    }
+  }
+  const input=page.locator('#job-search-input')
+  await input.fill('TypeScript')
+  await input.press('Enter')
+  await page.waitForResponse(r=>r.url().endsWith('/api/board') && r.request().postDataJSON()?.action==='search',{timeout:5000}).catch(()=>{})
+  await trigger.focus()
+  await preview.waitFor({timeout:3000})
+  const scroll=await page.evaluate(()=>window.scrollY)
+  await action('paste',{title:'TypeScript developer',company:'Pine Street',url:'https://example.org/jobs/4',description:'Build TypeScript tools.'})
+  await page.getByText('Pine Street',{exact:false}).first().waitFor({timeout:22000})
+  assert.equal(await input.inputValue(),'TypeScript')
+  assert.ok(await trigger.evaluate(el=>el===document.activeElement))
+  assert.equal(await page.evaluate(()=>window.scrollY),scroll)
+  assert.ok(await preview.isVisible())
+  await page.close()
+  await new Promise(resolve=>setTimeout(resolve,2500))
+  assert.equal(worker.exitCode,null)
+  assert.equal((await action('state')).workerOnline,true)
+  await stop(worker)
+  assert.deepEqual(errors,[])
+  const payload=new FormData()
+  payload.append('files',new Blob(['Created reports using SQL.'],{type:'text/plain'}),'notes.txt')
+  payload.append('files',new Blob(['invalid'],{type:'application/pdf'}),'invalid.pdf')
+  const uploaded=await fetch(origin+'/api/board',{method:'POST',headers:{origin},body:payload})
+  assert.equal(uploaded.status,200)
+  const profile=await uploaded.json()
+  assert.ok(profile.files.some(f=>f.error))
+  assert.ok(profile.files.some(f=>f.preview.includes('SQL')))
+  const packet=await action('preview',{jobId})
+  assert.ok(!packet.text.includes('SQL'))
+  assert.ok(packet.files.length)
+  for(const file of packet.files){
+    const url=new URL(file.url,origin)
+    assert.equal(url.origin,origin)
+    const res=await fetch(url)
+    assert.ok(res.ok && (await res.arrayBuffer()).byteLength>100)
+  }
+  await action('apply',{jobId,packetId:packet.id})
+  run('runner.ts','--once')
+  const read=async()=> (await action('state')).applications.filter(a=>a.job.id===jobId)
+  const first=await read()
+  assert.equal(first.length,1)
+  assert.ok(first[0].receipt)
+  run('runner.ts','--once')
+  const second=await read()
+  assert.equal(second.length,1)
+  assert.deepEqual(second[0].receipt,first[0].receipt)
+  console.log('Dry run, tab close, restart and receipt checks passed')
+} finally {
+  await browser?.close()
+  await stop(worker)
+  await stop(server)
+}

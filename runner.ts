@@ -1,9 +1,12 @@
-import {openStore} from './core/store'
+import {openStore,put} from './core/store'
 import {hooks} from './core/services'
 import {tick} from './worker'
 
 async function run(){
   const db=openStore()
+  const heartbeat=()=>put(db,'runtime','heartbeat',Date.now())
+  heartbeat()
+  const timer=setInterval(heartbeat,10000)
   try {
     do {
       try { await tick(db,hooks(db)) }
@@ -14,6 +17,6 @@ async function run(){
       if(process.argv.includes('--once')) break
       await new Promise(resolve=>setTimeout(resolve,10000))
     } while(true)
-  } finally { db.close() }
+  } finally { clearInterval(timer); db.close() }
 }
 void run()
