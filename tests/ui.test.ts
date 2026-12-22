@@ -1,0 +1,157 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { createBoardClient, BoardApiError } from '../components/board-api'
+import {
+  countActiveFilters,
+  descriptionExcerpt,
+  filterApplications,
+  formatAge,
+  formatCountdown,
+  formatPay,
+  getGmailLink,
+  groupAttention,
+  safeHref,
+  splitCommaList,
+  splitLines,
+  toggleListValue,
+} from '../components/format'
+import { createMockBoardHandler, createSyntheticBoardState } from './ui-mock'
+
+test('safeHref permits http, https, and single-slash relative paths only', () => {
+  assert.equal(safeHref('https://example.org/job/1'), 'https://example.org/job/1')
+  assert.equal(safeHref('http://localhost:3000/test'), 'http://localhost:3000/test')
+  assert.equal(safeHref('/api/files/p1/resume.pdf'), '/api/files/p1/resume.pdf')
+  assert.equal(safeHref('//evil.example/x'), undefined)
+  assert.equal(safeHref('javascript:alert(1)'), undefined)
+  assert.equal(safeHref('data:text/html,hi'), undefined)
+  assert.equal(safeHref(''), undefined)
+})
+
+test('formatPay displays currency, period, and honest missing value', () => {
+  assert.equal(formatPay({ pay: 35, currency: 'USD', period: 'hour' }), '$35/hr')
+  assert.equal(formatPay({ pay: 120000, currency: 'USD', period: 'year' }), '$120,000/yr')
+  assert.equal(formatPay({ pay: 42, currency: 'CAD', period: 'month' }), 'CA$42/mo')
+  assert.equal(formatPay({}), 'Not listed')
+  assert.equal(formatPay({ pay: 0 }), 'Not listed')
+})
+
+test('formatCountdown and formatAge compute deterministic tabular strings', () => {
+  const base = Date.parse('2026-12-22T12:00:00.000Z')
+  assert.equal(formatCountdown('2026-12-22T12:05:09.000Z', base), '5:09')
+  assert.equal(formatCountdown('2026-12-22T13:02:04.000Z', base), '1:02:04')
+  assert.equal(formatCountdown('2026-12-22T11:59:00.000Z', base), 'Due now')
+  assert.equal(formatAge('2026-12-22T09:00:00.000Z', base), '3h')
+  assert.equal(formatAge('2026-12-20T12:00:00.000Z', base), '2d')
+  assert.equal(formatAge(undefined, base), 'Unknown')
+})
+
+test('descriptionExcerpt returns null when missing and truncates cleanly on word boundary', () => {
+  assert.equal(descriptionExcerpt(undefined), null)
+  assert.equal(descriptionExcerpt('   \n\t '), null)
+  const longText = 'Build reliable TypeScript services for local scheduling pipelines. '.repeat(8)
+  const excerpt = descriptionExcerpt(longText, 120)
+  assert.ok(excerpt && excerpt.endsWith('...') && excerpt.length <= 124)
+})
+
+test('filter helpers toggle values, split lists, and count active fields', () => {
+  assert.deepEqual(toggleListValue(['Remote'], 'Hybrid'), ['Remote', 'Hybrid'])
+  assert.deepEqual(toggleListValue(['Remote', 'Hybrid'], 'remote'), ['Hybrid'])
+  assert.deepEqual(splitCommaList('Toronto, New York, , London'), ['Toronto', 'New York', 'London'])
+  assert.deepEqual(splitLines('https://a.example\r\n\nhttps://b.example\n'), ['https://a.example', 'https://b.example'])
+  assert.equal(
+    countActiveFilters({
+      families: ['Software engineering'],
+      modes: ['Remote'],
+      minPay: 30,
+      allowUnknown: false,
+      strict: true,
+    }),
+    5,
+  )
+})
+
+test('filterApplications searches company/role/source/date/status and extracts Gmail link', () => {
+  const state = createSyntheticBoardState(Date.parse('2026-12-22T12:00:00.000Z'))
+  const bySource = filterApplications(state.applications, { source: 'Greenhouse' })
+  assert.equal(bySource.length, 1)
+  assert.equal(bySource[0].job.company, 'Willow Labs')
+  assert.equal(
+    getGmailLink(bySource[0]),
+    'https://mail.google.com/mail/u/0/#inbox/synthetic-thread-1',
+  )
+
+  const byStatus = filterApplications(state.applications, { status: 'Applied' })
+  assert.equal(byStatus.length, 1)
+  assert.equal(byStatus[0].job.company, 'Cedar Systems')
+
+  const byDate = filterApplications(state.applications, { date: '2026-12-20' })
+  assert.equal(byDate.length, 1)
+  assert.equal(byDate[0].id, 'app-2')
+
+  const byQuery = filterApplications(state.applications, { search: 'RCPT-48192' })
+  assert.equal(byQuery.length, 1)
+  assert.equal(byQuery[0].id, 'app-1')
+})
+
+test('groupAttention splits items into dueSoon (chronological) and decisions', () => {
+  const state = createSyntheticBoardState(Date.parse('2026-12-22T12:00:00.000Z'))
+  const grouped = groupAttention(state.attention)
+  assert.deepEqual(grouped.dueSoon.map((i) => i.id), ['att-1', 'att-3'])
+  assert.deepEqual(grouped.decisions.map((i) => i.id), ['att-2'])
+})
+
+test('boardClient posts JSON actions and multipart upload per CONTRACTS.md', async () => {
+  const handler = createMockBoardHandler()
+  const calls: { url: string; contentType: string | null; action: string | null }[] = []
+
+  const client = createBoardClient(async (input, init) => {
+    const url = String(input)
+    if (init?.body instanceof FormData) {
+      calls.push({ url, contentType: 'multipart/form-data', action: String(init.body.get('action')) })
+      const files = init.body.getAll('files')
+      assert.equal(files.length, 2)
+      return new Response(JSON.stringify({ ok: true }), { status: 200 })
+    }
+    const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+    calls.push({ url, contentType: 'application/json', action: String(body.action) })
+    const result = handler(body)
+    return new Response(JSON.stringify(result.json), { status: result.status })
+  })
+
+  const initial = await client.getState()
+  assert.equal(initial.jobs.length, 4)
+
+  const search = await client.search('remote intern', {}, true)
+  assert.equal(search.jobs.length, 1)
+  assert.deepEqual(search.filters.modes, ['Remote'])
+
+  const packet = await client.previewPacket('job-2')
+  assert.equal(packet.jobId, 'job-2')
+  assert.equal(packet.warnings.length, 1)
+
+  await client.applyToJob('job-2', packet.id)
+  await client.toggleSaveJob('job-3')
+  await client.pasteJob({ url: 'https://example.org/jobs/pasted-1', title: 'QA engineer' })
+  await client.correctApplication('app-2', 'Interview')
+  await client.resolveAttention('att-2', 'May 2027')
+  await client.saveSettings({ ...initial.settings, paused: true, dailyCap: 3 })
+  await client.uploadFiles([
+    new File(['a'], 'resume.txt', { type: 'text/plain' }),
+    new File(['b'], 'notes.txt', { type: 'text/plain' }),
+  ])
+
+  const updated = await client.getState()
+  assert.equal(updated.settings.paused, true)
+  assert.equal(updated.settings.dailyCap, 3)
+  assert.ok(updated.saved.includes('job-3'))
+  assert.equal(updated.jobs[0].source, 'pasted')
+  assert.equal(updated.attention.find((a) => a.id === 'att-2'), undefined)
+
+  await assert.rejects(
+    () => client.previewPacket('missing-job'),
+    (err: unknown) => err instanceof BoardApiError && err.status === 404 && /Job not found/.test(err.message),
+  )
+
+  assert.equal(calls.every((c) => c.url === '/api/board'), true)
+  assert.ok(calls.some((c) => c.contentType === 'multipart/form-data' && c.action === 'upload'))
+})
