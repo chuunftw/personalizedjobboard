@@ -513,3 +513,152 @@ test('Gmail sync uses independent lease/schedule, forwards job-alert leads once,
   assert.equal(r4.recovered,1)
  }finally{cleanup()}
 })
+
+test('stale worker finalization and release are fenced against recovered uncertain, reconciled, and newer attempts',async()=>{
+ const {db,cleanup}=makeTempDb()
+ try{
+  const job=makeJob({id:'job-fence'})
+  enqueue(db,job,makePacket(job.id),{now:'2026-12-20T10:00:00.000Z'})
+
+  let releaseSlowSubmit!:()=>void
+  const submitStarted=new Promise<void>(resolveStarted=>{
+   const slowConnector:Connector={
+    id:'slow-fenced',
+    supports:()=>true,
+    submit:async()=>{
+     resolveStarted()
+     await new Promise<void>(r=>{releaseSlowSubmit=r})
+     return {ok:true,receipt:'stale-late-receipt',confirmedAt:'2026-12-20T10:05:00.000Z'}
+    },
+   }
+
+   const tickPromise=tick(db,noopHooks(),{
+    connector:slowConnector,
+    ownerId:'worker-stale',
+    leaseMs:100,
+    timeoutMs:5_000,
+    now:()=>new Date('2026-12-20T10:00:00.000Z'),
+   })
+
+   // Store promise on global for awaiting below (scoped cleanly via closure).
+   void tickPromise.then(res=>{(submitStarted as unknown as {res?:unknown}).res=res})
+  })
+
+  await submitStarted
+
+  // Simulate another worker recovering the expired lease to 'uncertain' while worker-stale is still in flight.
+  const recoveredTick=await tick(db,noopHooks(),{
+   ownerId:'worker-recover',
+   now:()=>new Date('2026-12-20T10:02:00.000Z'),
+  })
+  assert.equal(recoveredTick.recovered,1)
+  assert.equal(state(db).applications[0].status,'uncertain')
+
+  // Let worker-stale complete — fencing MUST prevent it from overwriting 'uncertain' with 'stale-late-receipt'.
+  releaseSlowSubmit()
+  await new Promise(r=>setTimeout(r,30))
+
+  const appAfter=state(db).applications[0]
+  assert.equal(appAfter.status,'uncertain')
+  assert.equal(appAfter.receipt,undefined)
+  const attRow=db.prepare(`SELECT status,receipt FROM worker_attempts WHERE job_id='job-fence'`).get()
+  assert.equal(attRow?.status,'uncertain')
+  assert.equal(attRow?.receipt,null)
+
+  // Also ensure reconciling to confirmed is never clobbered.
+  const reconcileAtt=state(db).attention.find(a=>a.action==='reconcile_submission')!
+  resolve(db,reconcileAtt.id,'confirm_submitted',{now:'2026-12-20T10:03:00.000Z'})
+  assert.equal(state(db).applications[0].receipt,'manual-confirmed')
+ }finally{cleanup()}
+})
+
+test('explicit requeue after failed_permanent and unsupported never sticks queued, terminal outcomes stay locked, and dailyCap=0 allows handoff',async()=>{
+ const {db,cleanup}=makeTempDb()
+ try{
+  // 1. failed_permanent -> explicit enqueue -> succeeds (not stuck queued)
+  const failJob=makeJob({id:'job-requeue-fail'})
+  enqueue(db,failJob,makePacket(failJob.id),{now:'2026-12-20T09:00:00.000Z'})
+  const permFail:Connector={
+   id:'perm-fail',
+   supports:()=>true,
+   submit:async()=>({ok:false,kind:'permanent',reason:'bad payload'}),
+  }
+  await tick(db,noopHooks(),{connector:permFail,maxAttempts:1,now:()=>new Date('2026-12-20T09:01:00.000Z')})
+  assert.equal(state(db).applications.find(a=>a.id===failJob.id)?.status,'failed')
+
+  enqueue(db,failJob,makePacket(failJob.id,{text:'Fixed packet'}),{now:'2026-12-20T09:02:00.000Z'})
+  const resRequeue=await tick(db,noopHooks(),{maxAttempts:1,now:()=>new Date('2026-12-20T09:03:00.000Z')})
+  assert.equal(resRequeue.succeeded,1)
+  assert.equal(state(db).applications.find(a=>a.id===failJob.id)?.status,'applied')
+
+  // 2. Terminal outcome locked against enqueue & claim
+  const termJob=makeJob({id:'job-terminal'})
+  manual(db,termJob,'rejected','2026-12-20T09:00:00.000Z')
+  const locked=enqueue(db,termJob,makePacket(termJob.id),{now:'2026-12-20T09:05:00.000Z'})
+  assert.equal(locked.outcome,'rejected')
+  const termTick=await tick(db,noopHooks(),{now:()=>new Date('2026-12-20T09:06:00.000Z')})
+  assert.equal(termTick.attempted,0)
+
+  // 3. unsupported -> explicit enqueue with supporting connector succeeds (never stuck queued)
+  const liveJob=makeJob({id:'job-live-handoff',source:'greenhouse'})
+  enqueue(db,liveJob,makePacket(liveJob.id),{now:'2026-12-20T09:07:00.000Z'})
+  // With dailyCap=0: live unsupported job STILL moves to needs_handoff while supported fixture stays queued.
+  put(db,'config','settings',{...defaults,dailyCap:0})
+  const supportedHeld=makeJob({id:'job-held-cap0'})
+  enqueue(db,supportedHeld,makePacket(supportedHeld.id),{now:'2026-12-20T09:08:00.000Z'})
+
+  const cap0Res=await tick(db,noopHooks(),{now:()=>new Date('2026-12-20T09:09:00.000Z')})
+  assert.equal(cap0Res.handoffs,1)
+  assert.equal(cap0Res.skippedQuota,1)
+  assert.equal(cap0Res.succeeded,0)
+  assert.equal(state(db).applications.find(a=>a.id===liveJob.id)?.status,'needs_handoff')
+  assert.equal(state(db).applications.find(a=>a.id===supportedHeld.id)?.status,'queued')
+
+  // Re-enqueue unsupported with a supporting connector and non-zero cap -> succeeds cleanly.
+  put(db,'config','settings',{...defaults,dailyCap:5})
+  enqueue(db,liveJob,makePacket(liveJob.id,{text:'Updated packet'}),{now:'2026-12-20T09:10:00.000Z'})
+  const customConnector:Connector={
+   id:'custom',
+   supports:()=>true,
+   submit:async()=>({ok:true,receipt:'custom-ok',confirmedAt:'2026-12-20T09:11:00.000Z'}),
+  }
+  const afterHandoff=await tick(db,noopHooks(),{connector:customConnector,now:()=>new Date('2026-12-20T09:11:00.000Z')})
+  assert.equal(afterHandoff.succeeded,2)
+  assert.equal(state(db).applications.find(a=>a.id===liveJob.id)?.status,'applied')
+ }finally{cleanup()}
+})
+
+test('mid-sync pause does not ack lead hashes or advance cursor, retrying after resume',async()=>{
+ const {db,cleanup}=makeTempDb()
+ try{
+  const lead:Alert={
+   id:'lead-pause-1',
+   from:'jobalerts-noreply@linkedin.com',
+   subject:'Your LinkedIn job alert for backend intern',
+   body:'Backend Intern at Willow Labs',
+   date:'2026-12-20T09:00:00.000Z',
+  }
+  let calls=0
+  const pausingClient={
+   fetchAlerts:async()=>{
+    calls++
+    if(calls===1) put(db,'config','settings',{...defaults,paused:true})
+    return [lead]
+   },
+  }
+  const seen:Alert[]=[]
+  const hooks=noopHooks({alerts:async(l)=>{seen.push(...l)}})
+
+  const r1=await tick(db,hooks,{gmailClient:pausingClient,now:()=>new Date('2026-12-20T10:00:00.000Z')})
+  assert.equal(r1.paused,true)
+  assert.equal(seen.length,0)
+  assert.equal(state(db).gmail.lastSync,undefined)
+
+  // Resume -> lead was NOT acked during pause so it retries and imports exactly once.
+  put(db,'config','settings',{...defaults,paused:false})
+  const r2=await tick(db,hooks,{gmailClient:pausingClient,now:()=>new Date('2026-12-20T10:01:00.000Z')})
+  assert.equal(r2.leadAlertsForwarded,1)
+  assert.equal(seen.length,1)
+  assert.equal(state(db).gmail.lastSync,'2026-12-20T10:01:00.000Z')
+ }finally{cleanup()}
+})

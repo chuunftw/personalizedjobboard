@@ -63,9 +63,17 @@ test('Next.js Gmail API routes fail closed without env, redirect when configured
   assert.equal(missingResp.status,400)
 
   const badStateResp=await gmailCallbackGet(new Request('http://127.0.0.1:3000/api/gmail/callback?code=abc&state=invalid',{
-   headers:{accept:'application/json'},
+   headers:{accept:'application/json',referer:'https://accounts.google.com/'},
   }))
   assert.equal(badStateResp.status,400)
+
+  // Non-loopback host or Origin MUST be rejected with 403 on GET /api/gmail.
+  const remoteHostResp=await gmailConnectGet(new Request('https://evil.example/api/gmail?format=json'))
+  assert.equal(remoteHostResp.status,403)
+  const badOriginResp=await gmailConnectGet(new Request('http://127.0.0.1:3000/api/gmail?format=json',{
+   headers:{origin:'https://evil.example'},
+  }))
+  assert.equal(badOriginResp.status,403)
  }finally{
   for(const [k,v] of Object.entries(saved)){
    if(v!==undefined) process.env[k]=v

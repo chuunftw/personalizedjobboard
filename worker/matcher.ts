@@ -379,13 +379,25 @@ function matchAlertToApplication(db:DB,parsed:ParsedAlert,apps:Application[]):Ma
  const alertRoleTokens=parsed.role?roleTokens(parsed.role):new Set<string>()
  const alertMs=new Date(parsed.date).getTime()
 
- const scored:{app:Application;score:number}[]=[]
+function tokenMatchCompany(a:string,b:string):boolean{
+ if(a===b) return true
+ const shorter=a.length<=b.length?a:b
+ const longer=a.length<=b.length?b:a
+ // Require at least 4 chars and full word-token containment (never short substrings like "ai" or "co").
+ if(shorter.length<4) return false
+ const shorterTokens=shorter.split(' ').filter(Boolean)
+ const longerTokens=new Set(longer.split(' ').filter(Boolean))
+ if(shorterTokens.length===0) return false
+ return shorterTokens.every(tok=>longerTokens.has(tok))
+}
+
+const scored:{app:Application;score:number}[]=[]
  for(const app of apps){
   const appCompany=normalizeCompany(app.job.company||'')
   if(!appCompany||!alertCompany) continue
   const companyExact=appCompany===alertCompany
-  const companyContains=appCompany.includes(alertCompany)||alertCompany.includes(appCompany)
-  if(!companyExact&&!companyContains) continue
+  const companyStrong=alertRoleTokens.size>0?tokenMatchCompany(appCompany,alertCompany):companyExact
+  if(!companyStrong) continue
 
   const meta=metas.get(app.id)
   const anchorMs=new Date(meta?.createdAt||app.updated).getTime()
@@ -416,6 +428,12 @@ function matchAlertToApplication(db:DB,parsed:ParsedAlert,apps:Application[]):Ma
  return {kind:'ambiguous',candidates:scored.map(s=>s.app),reason:'multiple applications match company, role, and timing'}
 }
 
+export type LeadAckEntry={
+ hash:string
+ source:AlertSource
+ date:string
+}
+
 export type AlertProcessResult={
  processed:number
  deduplicated:number
@@ -428,6 +446,20 @@ export type AlertProcessResult={
  jobLeads:number
  processedAlerts:Alert[]
  leadAlerts:Alert[]
+ leadEntries:LeadAckEntry[]
+}
+
+export function ackLeadHashes(db:DB,entries:LeadAckEntry[],nowIso=new Date().toISOString()):void{
+ if(entries.length===0) return
+ ensureWorkerSchema(db)
+ withImmediateTx(db,()=>{
+  const stmt=db.prepare(
+   'INSERT OR IGNORE INTO worker_alert_dedup(alert_hash,semantic_key,source,event,app_id,event_at,processed_at) VALUES(?,?,?,?,?,?,?)',
+  )
+  for(const entry of entries){
+   stmt.run(entry.hash,null,entry.source,'job_lead',null,entry.date,nowIso)
+  }
+ })
 }
 
 function toSanitizedAlert(parsed:ParsedAlert):Alert{
@@ -441,8 +473,14 @@ function toSanitizedAlert(parsed:ParsedAlert):Alert{
  }
 }
 
-export function processAlerts(db:DB,alerts:Alert[],nowIso=new Date().toISOString()):AlertProcessResult{
+export function processAlerts(
+ db:DB,
+ alerts:Alert[],
+ nowIso=new Date().toISOString(),
+ opts?:{deferLeads?:boolean},
+):AlertProcessResult{
  ensureWorkerSchema(db)
+ const deferLeads=Boolean(opts?.deferLeads)
  const result:AlertProcessResult={
   processed:0,
   deduplicated:0,
@@ -455,6 +493,7 @@ export function processAlerts(db:DB,alerts:Alert[],nowIso=new Date().toISOString
   jobLeads:0,
   processedAlerts:[],
   leadAlerts:[],
+  leadEntries:[],
  }
  if(alerts.length===0) return result
 
@@ -478,10 +517,15 @@ export function processAlerts(db:DB,alerts:Alert[],nowIso=new Date().toISOString
 
    // Pure job advertisement / digest leads: dedup by hash only, create NO attention items, forward transiently to hooks.alerts.
    if(parsed.isJobLead){
-    db.prepare('INSERT INTO worker_alert_dedup(alert_hash,semantic_key,source,event,app_id,event_at,processed_at) VALUES(?,?,?,?,?,?,?)')
-     .run(parsed.hash,null,parsed.source,'job_lead',null,parsed.date,nowIso)
+    if(!deferLeads){
+     db.prepare('INSERT INTO worker_alert_dedup(alert_hash,semantic_key,source,event,app_id,event_at,processed_at) VALUES(?,?,?,?,?,?,?)')
+      .run(parsed.hash,null,parsed.source,'job_lead',null,parsed.date,nowIso)
+    }
     const rawLead=transientByHash.get(parsed.hash)
-    if(rawLead) result.leadAlerts.push(rawLead)
+    if(rawLead){
+     result.leadAlerts.push(rawLead)
+     result.leadEntries.push({hash:parsed.hash,source:parsed.source,date:parsed.date})
+    }
     result.jobLeads++
     result.processed++
     continue
@@ -577,23 +621,22 @@ export function processAlerts(db:DB,alerts:Alert[],nowIso=new Date().toISOString
        appChanged=true
       }
      }else if(app.outcome!==parsed.event){
-      if(isOlder){
-       result.regressedSkipped++
-      }else{
-       const created=createAttention(db,{
-        kind:'resolve_conflict',
-        dedupKey:`conflict:${app.id}:${app.outcome}:${parsed.event}`,
-        title:`Outcome conflict · ${app.job.company}`,
-        detail:`Existing outcome "${app.outcome}" conflicts with a newer "${parsed.event}" update for ${app.job.title} (${sourceLabel}).`,
-        action:'resolve_conflict',
-        applicationId:app.id,
-        url:parsed.emailUrl,
-        options:[app.outcome,parsed.event],
-        proposedValue:parsed.event,
-        now:nowIso,
-       })
-       if(created) result.conflicts++
-      }
+      // Never overwrite existing outcome; route both newer and older conflicting outcomes to review.
+      const timingNote=isOlder?'an older':'a newer'
+      const created=createAttention(db,{
+       kind:'resolve_conflict',
+       dedupKey:`conflict:${app.id}:${app.outcome}:${parsed.event}`,
+       title:`Outcome conflict · ${app.job.company}`,
+       detail:`Existing outcome "${app.outcome}" conflicts with ${timingNote} "${parsed.event}" update for ${app.job.title} (${sourceLabel}).`,
+       action:'resolve_conflict',
+       applicationId:app.id,
+       url:parsed.emailUrl,
+       options:[app.outcome,parsed.event],
+       proposedValue:parsed.event,
+       now:nowIso,
+      })
+      if(created) result.conflicts++
+      if(isOlder) result.regressedSkipped++
      }
     }else if(!dupSemantic){
      const curRank=STAGE_RANK[app.status]??0

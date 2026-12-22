@@ -20,6 +20,8 @@ const OAUTH_STATE_TTL_MS=10*60*1000
 const MIN_LOOKBACK_DAYS=1
 const MAX_LOOKBACK_DAYS=90
 const MAX_FETCH_MESSAGES=50
+const MAX_FETCH_PAGES=5
+const DEFAULT_GMAIL_TIMEOUT_MS=15_000
 const AUTH_ROW_ID='primary'
 
 export type GmailConfig={
@@ -57,6 +59,27 @@ export type GmailFetchDeps={
  fetchImpl?:typeof fetch
  now?:()=>Date
  env?:NodeJS.ProcessEnv
+ timeoutMs?:number
+}
+
+async function fetchWithTimeout(
+ fetchFn:typeof fetch,
+ input:string,
+ init:RequestInit,
+ timeoutMs:number,
+):Promise<Response>{
+ const controller=new AbortController()
+ const timer=setTimeout(()=>controller.abort(new Error(`Gmail request timed out after ${timeoutMs}ms`)),timeoutMs)
+ try{
+  return await fetchFn(input,{...init,signal:controller.signal})
+ }catch(error){
+  if(controller.signal.aborted){
+   throw new Error(`Gmail request timed out after ${timeoutMs}ms`)
+  }
+  throw error
+ }finally{
+  clearTimeout(timer)
+ }
 }
 
 export type GmailClient={
@@ -133,13 +156,7 @@ export function buildGmailQuery(label:string,lookbackDays:number,nowMs:number,si
 
 export function hasOnlyReadonlyGmailScope(scopeString:string):boolean{
  const scopes=scopeString.trim().split(/\s+/).filter(Boolean)
- if(!scopes.includes(GMAIL_READONLY_SCOPE)) return false
- for(const s of scopes){
-  if(/gmail\.(send|modify|compose|insert|metadata|settings|labels)|mail\.google\.com/i.test(s)){
-   return false
-  }
- }
- return true
+ return scopes.length>0&&scopes.every(s=>s===GMAIL_READONLY_SCOPE)
 }
 
 export function createAuthUrl(db:DB,opts?:{env?:NodeJS.ProcessEnv;now?:()=>Date}):{url:string;expiresAt:string}{
@@ -182,6 +199,7 @@ export async function handleCallback(
  ensureWorkerSchema(db)
  const cfg=gmailConfig(deps.env)
  const fetchFn=deps.fetchImpl??globalThis.fetch
+ const timeoutMs=deps.timeoutMs??DEFAULT_GMAIL_TIMEOUT_MS
  const now=(deps.now?deps.now():new Date())
  const nowIso=now.toISOString()
 
@@ -204,7 +222,7 @@ export async function handleCallback(
  const verifier=decryptSecret(verifierEnc,cfg.tokenKey)
 
  // Exchange authorization code for tokens
- const tokenResp=await fetchFn(GOOGLE_TOKEN_URL,{
+ const tokenResp=await fetchWithTimeout(fetchFn,GOOGLE_TOKEN_URL,{
   method:'POST',
   headers:{'content-type':'application/x-www-form-urlencoded'},
   body:new URLSearchParams({
@@ -215,7 +233,7 @@ export async function handleCallback(
    grant_type:'authorization_code',
    redirect_uri:cfg.redirectUri,
   }),
- })
+ },timeoutMs)
  if(!tokenResp.ok){
   throw new Error(`Gmail token exchange failed (HTTP ${tokenResp.status})`)
  }
@@ -234,9 +252,9 @@ export async function handleCallback(
  }
 
  // Verify connected account matches GMAIL_EXPECTED_EMAIL (fail closed)
- const profileResp=await fetchFn(`${GMAIL_API_BASE}/profile`,{
+ const profileResp=await fetchWithTimeout(fetchFn,`${GMAIL_API_BASE}/profile`,{
   headers:{authorization:`Bearer ${tokenJson.access_token}`},
- })
+ },timeoutMs)
  if(!profileResp.ok){
   throw new Error(`Gmail profile verification failed (HTTP ${profileResp.status})`)
  }
@@ -371,15 +389,29 @@ function collectBodyParts(payload:GmailMessagePayload|undefined,out:{plain:strin
  }
 }
 
+function extractUrls(text:string):Set<string>{
+ const urls=new Set<string>()
+ const matches=text.match(/https?:\/\/[^\s)>"'<]+/gi)||[]
+ for(const m of matches) urls.add(m.replace(/[.,;]+$/,''))
+ return urls
+}
+
 function extractBody(payload?:GmailMessagePayload):string{
  if(!payload) return ''
  const out={plain:[] as string[],html:[] as string[]}
  collectBodyParts(payload,out)
  const plain=out.plain.join('\n').trim()
  const html=out.html.join('\n').trim()
- if(plain&&(/https?:\/\//i.test(plain)||!html)) return plain
- if(html&&plain) return `${plain}\n${html}`
+ if(plain&&html){
+  const plainUrls=extractUrls(plain)
+  const htmlUrls=extractUrls(html)
+  for(const u of htmlUrls){
+   if(!plainUrls.has(u)) return `${plain}\n${html}`
+  }
+  return plain
+ }
  if(html) return html
+ if(plain) return plain
  if(payload.body?.data) return decodeBase64Url(payload.body.data)
  return ''
 }
@@ -403,12 +435,14 @@ export function createOAuthGmailClient(db:DB,deps:GmailFetchDeps={}):GmailClient
  }
 
  const fetchFn=deps.fetchImpl??globalThis.fetch
+ const timeoutMs=deps.timeoutMs??DEFAULT_GMAIL_TIMEOUT_MS
  const nowFn=deps.now??(()=>new Date())
 
  async function getAccessToken():Promise<string>{
   const freshRow=db.prepare('SELECT tokens_enc FROM gmail_auth WHERE id=? AND connected=1').get(AUTH_ROW_ID)
   if(!freshRow?.tokens_enc) throw new Error('Gmail is disconnected')
-  const tokens=JSON.parse(decryptSecret(String(freshRow.tokens_enc),cfg.tokenKey)) as StoredTokens
+  const priorEnc=String(freshRow.tokens_enc)
+  const tokens=JSON.parse(decryptSecret(priorEnc,cfg.tokenKey)) as StoredTokens
   const expMs=new Date(tokens.expiresAt).getTime()
   const nowMs=nowFn().getTime()
   if(!Number.isNaN(expMs)&&expMs>nowMs+60_000){
@@ -417,7 +451,7 @@ export function createOAuthGmailClient(db:DB,deps:GmailFetchDeps={}):GmailClient
   if(!tokens.refreshToken){
    throw new Error('Gmail access token expired and no refresh token is available')
   }
-  const resp=await fetchFn(GOOGLE_TOKEN_URL,{
+  const resp=await fetchWithTimeout(fetchFn,GOOGLE_TOKEN_URL,{
    method:'POST',
    headers:{'content-type':'application/x-www-form-urlencoded'},
    body:new URLSearchParams({
@@ -426,13 +460,13 @@ export function createOAuthGmailClient(db:DB,deps:GmailFetchDeps={}):GmailClient
     refresh_token:tokens.refreshToken,
     grant_type:'refresh_token',
    }),
-  })
+  },timeoutMs)
   if(!resp.ok){
    throw new Error(`Gmail token refresh failed (HTTP ${resp.status})`)
   }
   const json=await resp.json() as {access_token?:string;expires_in?:number;scope?:string}
   if(!json.access_token) throw new Error('Gmail refresh response missing access token')
-  if(json.scope&&!hasOnlyReadonlyGmailScope(json.scope)){
+  if(json.scope!==undefined&&!hasOnlyReadonlyGmailScope(json.scope)){
    throw new Error('Refreshed OAuth scope is not strictly gmail.readonly')
   }
   const expiresAt=new Date(nowMs+(json.expires_in??3600)*1000).toISOString()
@@ -443,8 +477,11 @@ export function createOAuthGmailClient(db:DB,deps:GmailFetchDeps={}):GmailClient
    scope:GMAIL_READONLY_SCOPE,
   }
   const enc=encryptSecret(JSON.stringify(updated),cfg.tokenKey)
-  db.prepare('UPDATE gmail_auth SET tokens_enc=?,expires_at=?,updated_at=? WHERE id=?')
-   .run(enc,expiresAt,new Date(nowMs).toISOString(),AUTH_ROW_ID)
+  const upd=db.prepare('UPDATE gmail_auth SET tokens_enc=?,expires_at=?,updated_at=? WHERE id=? AND connected=1 AND tokens_enc=?')
+   .run(enc,expiresAt,new Date(nowMs).toISOString(),AUTH_ROW_ID,priorEnc)
+  if(Number(upd.changes)!==1){
+   throw new Error('Gmail was disconnected or tokens changed during refresh')
+  }
   return updated.accessToken
  }
 
@@ -456,24 +493,39 @@ export function createOAuthGmailClient(db:DB,deps:GmailFetchDeps={}):GmailClient
    }
    const q=buildGmailQuery(cleanLabel,lookbackDays,nowFn().getTime(),since)
    const accessToken=await getAccessToken()
-   const listUrl=new URL(`${GMAIL_API_BASE}/messages`)
-   listUrl.searchParams.set('q',q)
-   listUrl.searchParams.set('maxResults',String(MAX_FETCH_MESSAGES))
 
-   const listResp=await fetchFn(listUrl.toString(),{
-    headers:{authorization:`Bearer ${accessToken}`},
-   })
-   if(!listResp.ok){
-    throw new Error(`Gmail list messages failed (HTTP ${listResp.status})`)
-   }
-   const listJson=await listResp.json() as {messages?:{id:string;threadId?:string}[]}
-   const ids=(listJson.messages||[]).slice(0,MAX_FETCH_MESSAGES)
-   const alerts:Alert[]=[]
+   const ids:{id:string;threadId?:string}[]=[]
+   const seenIds=new Set<string>()
+   let pageToken:string|undefined
+   for(let page=0;page<MAX_FETCH_PAGES&&ids.length<MAX_FETCH_MESSAGES;page++){
+    const remaining=MAX_FETCH_MESSAGES-ids.length
+    const listUrl=new URL(`${GMAIL_API_BASE}/messages`)
+    listUrl.searchParams.set('q',q)
+    listUrl.searchParams.set('maxResults',String(remaining))
+    if(pageToken) listUrl.searchParams.set('pageToken',pageToken)
 
-   for(const ref of ids){
-    const msgResp=await fetchFn(`${GMAIL_API_BASE}/messages/${encodeURIComponent(ref.id)}?format=full`,{
+    const listResp=await fetchWithTimeout(fetchFn,listUrl.toString(),{
      headers:{authorization:`Bearer ${accessToken}`},
-    })
+    },timeoutMs)
+    if(!listResp.ok){
+     throw new Error(`Gmail list messages failed (HTTP ${listResp.status})`)
+    }
+    const listJson=await listResp.json() as {messages?:{id:string;threadId?:string}[];nextPageToken?:string}
+    for(const ref of listJson.messages||[]){
+     if(!ref?.id||seenIds.has(ref.id)) continue
+     seenIds.add(ref.id)
+     ids.push(ref)
+     if(ids.length>=MAX_FETCH_MESSAGES) break
+    }
+    if(!listJson.nextPageToken||ids.length>=MAX_FETCH_MESSAGES) break
+    pageToken=listJson.nextPageToken
+   }
+
+   const alerts:Alert[]=[]
+   for(const ref of ids){
+    const msgResp=await fetchWithTimeout(fetchFn,`${GMAIL_API_BASE}/messages/${encodeURIComponent(ref.id)}?format=full`,{
+     headers:{authorization:`Bearer ${accessToken}`},
+    },timeoutMs)
     if(!msgResp.ok) continue
     const msg=await msgResp.json() as GmailMessageResponse
     const internalMs=msg.internalDate?Number(msg.internalDate):NaN
