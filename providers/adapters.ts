@@ -151,7 +151,7 @@ export function buildGeminiBody(prepared: PreparedTask, maxOutputTokens: number)
       },
     ],
     generationConfig: {
-      temperature: 0,
+      // Omit temperature/topP/topK (deprecated on Gemini 3.x) and thinkingConfig (model defaults differ).
       maxOutputTokens,
       responseMimeType: 'application/json',
       responseSchema: GEMINI_SCHEMAS[prepared.task],
