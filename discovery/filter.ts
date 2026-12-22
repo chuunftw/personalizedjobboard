@@ -178,6 +178,11 @@ export function parseQuery(query: string): ParseQueryResult {
     }
   }
 
+  // Explicit strict intent (e.g., "strictly", "must pay", "only jobs with listed term/pay").
+  if (/\b(?:strict|strictly)\b|\bmust\s+(?:pay|list|state|include|specify|have)\b|\bonly\s+(?:jobs|roles|postings)?\s*with\s+(?:listed\s+|disclosed\s+|known\s+)?(?:pay|salary|compensation|term)\b|\b(?:disclosed|listed|known)\s+(?:pay|salary|compensation|term)\s+only\b/i.test(text)) {
+    filters.strict = true
+  }
+
   return { filters, clarifications }
 }
 
@@ -242,6 +247,10 @@ export async function resolveFilters(
 
   if (!interpret) {
     if (query.trim() && !effective.query) effective.query = query.trim()
+    if (effective.strict === true && effective.allowUnknown === true) {
+      effective.allowUnknown = false
+      clarifications.push('Strict mode overrides allowUnknown: true; jobs missing required fields were excluded.')
+    }
     if (effective.modes?.includes('Remote') && !effective.region) {
       clarifications.push('Remote region eligibility is not set; remote postings without a matching region filter may need review.')
     }
@@ -270,6 +279,14 @@ export async function resolveFilters(
   // Merge priority: explicit caller `base` > rule-based `parsed.filters` > sanitized `modelPartial`.
   // The model can fill missing constraints, never remove or weaken explicit caller filters.
   const merged: Filters = { ...modelPartial, ...parsed.filters, ...base }
+  // Explicit strict requests (filter `strict: true` or strict wording in query) override `allowUnknown: true` preferences.
+  if (base.strict === true || parsed.filters.strict === true) {
+    if (base.allowUnknown === true) {
+      clarifications.push('Strict mode overrides allowUnknown: true; jobs missing required fields were excluded.')
+    }
+    merged.strict = true
+    merged.allowUnknown = false
+  }
   if (query.trim() && !merged.query) merged.query = query.trim()
   if (merged.currency) merged.currency = normalizeCurrency(merged.currency) ?? merged.currency
   if (merged.period) merged.period = normalizePeriod(merged.period) ?? merged.period
@@ -280,6 +297,7 @@ export async function resolveFilters(
 }
 
 function shouldAllowUnknown(filters: Filters): boolean {
+  if (filters.strict === true) return false
   if (typeof filters.allowUnknown === 'boolean') return filters.allowUnknown
   if (filters.strict === false) return true
   return false

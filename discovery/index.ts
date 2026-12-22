@@ -17,6 +17,7 @@ const META_BUCKET = 'discovery_meta'
 export type ScanOptions = {
   fetcher?: FetchLike
   now?: string
+  alertsOnly?: boolean
 }
 
 export type PasteInput = {
@@ -97,55 +98,58 @@ function upsertJob(
  */
 export async function scan(db: DB, alerts: Alert[] = [], opts?: ScanOptions): Promise<Job[]> {
   const nowIso = opts?.now ?? new Date().toISOString()
-  const fetcher = opts?.fetcher ?? globalThis.fetch
-  const cfg = settings(db)
   const existingJobs = list<Job>(db, JOBS_BUCKET)
   const touched = new Map<string, Job>()
 
-  for (const rawFeed of cfg.feeds ?? []) {
-    const parsed = parseFeedUrl(rawFeed)
-    if (!parsed) continue
+  if (!opts?.alertsOnly) {
+    const fetcher = opts?.fetcher ?? globalThis.fetch
+    const cfg = settings(db)
 
-    let payload: unknown
-    try {
-      payload = await fetchAllowlistedFeed(parsed, fetcher)
-    } catch {
-      // Failed/errored feed must never close previously known jobs.
-      continue
-    }
+    for (const rawFeed of cfg.feeds ?? []) {
+      const parsed = parseFeedUrl(rawFeed)
+      if (!parsed) continue
 
-    let feedJobs: Job[]
-    try {
-      feedJobs = parseFeedPayload(parsed, payload)
-    } catch {
-      // Invalid payload must never close previously known jobs.
-      continue
-    }
+      let payload: unknown
+      try {
+        payload = await fetchAllowlistedFeed(parsed, fetcher)
+      } catch {
+        // Failed/errored feed must never close previously known jobs.
+        continue
+      }
 
-    const seenIdsThisFeed = new Set<string>()
-    for (const incoming of feedJobs) {
-      const saved = upsertJob(db, existingJobs, incoming, nowIso, {
-        feedUrl: parsed.url,
-        authoritative: true,
-      })
-      seenIdsThisFeed.add(saved.id)
-      touched.set(saved.id, saved)
-    }
+      let feedJobs: Job[]
+      try {
+        feedJobs = parseFeedPayload(parsed, payload)
+      } catch {
+        // Invalid payload must never close previously known jobs.
+        continue
+      }
 
-    // Closure tracking: mark open jobs previously seen in THIS feed as closed if absent now.
-    for (const job of existingJobs) {
-      if (job.closed || seenIdsThisFeed.has(job.id)) continue
-      const meta = getMeta(db, job.id, nowIso)
-      if (!meta.feedUrls.includes(parsed.url)) continue
-      const closedJob: Job = { ...job, closed: true }
-      put(db, JOBS_BUCKET, closedJob.id, closedJob)
-      meta.closedByFeed = true
-      meta.closedAt = meta.closedAt ?? nowIso
-      meta.lastSeen = nowIso
-      saveMeta(db, meta)
-      const idx = existingJobs.indexOf(job)
-      if (idx >= 0) existingJobs[idx] = closedJob
-      touched.set(closedJob.id, closedJob)
+      const seenIdsThisFeed = new Set<string>()
+      for (const incoming of feedJobs) {
+        const saved = upsertJob(db, existingJobs, incoming, nowIso, {
+          feedUrl: parsed.url,
+          authoritative: true,
+        })
+        seenIdsThisFeed.add(saved.id)
+        touched.set(saved.id, saved)
+      }
+
+      // Closure tracking: mark open jobs previously seen in THIS feed as closed if absent now.
+      for (const job of existingJobs) {
+        if (job.closed || seenIdsThisFeed.has(job.id)) continue
+        const meta = getMeta(db, job.id, nowIso)
+        if (!meta.feedUrls.includes(parsed.url)) continue
+        const closedJob: Job = { ...job, closed: true }
+        put(db, JOBS_BUCKET, closedJob.id, closedJob)
+        meta.closedByFeed = true
+        meta.closedAt = meta.closedAt ?? nowIso
+        meta.lastSeen = nowIso
+        saveMeta(db, meta)
+        const idx = existingJobs.indexOf(job)
+        if (idx >= 0) existingJobs[idx] = closedJob
+        touched.set(closedJob.id, closedJob)
+      }
     }
   }
 
