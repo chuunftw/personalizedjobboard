@@ -4,7 +4,7 @@ export type Job = {
  level?:string; employment?:string; posted?:string; closed?:boolean; questions?:string[]; coverRequired?:boolean;
  score?:number; reasons?:string[]
 }
-export type Filters = {query?:string; families?:string[]; levels?:string[]; employment?:string[]; modes?:string[]; locations?:string[]; region?:string; minPay?:number; strict?:boolean; currency?:string; period?:string; allowUnknown?:boolean; term?:string; blocked?:string[]; minScore?:number; maxDays?:number}
+export type Filters = {query?:string; families?:string[]; levels?:string[]; employment?:string[]; modes?:string[]; locations?:string[]; region?:string; minPay?:number; exclusivePay?:boolean; strict?:boolean; currency?:string; period?:string; allowUnknown?:boolean; term?:string; blocked?:string[]; minScore?:number; maxDays?:number}
 export type Settings = {filters:Filters; feeds:string[]; intervalMinutes:number; paused:boolean; live:boolean; autoApply:boolean; dailyCap:number; provider:'mock'|'gemini'|'openai'; monthlyUSD:number; cover:boolean; cv:boolean; label:string; lookbackDays:number}
 export type Fact = {id:string; text:string; source:string; verified:boolean; conflict?:string}
 export type Profile = {facts:Fact[]; answers:Record<string,string>; files:{id:string;name:string;preview:string;error?:string}[]}
