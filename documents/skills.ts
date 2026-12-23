@@ -623,6 +623,18 @@ export type CoverLetterDraft = {
   paragraphs: Array<{ text: string; factIds: string[]; section: string }>
 }
 
+function toFallbackCredentialSentence(item: TailoredFact, isSecond: boolean): string {
+  const raw = item.fact.text.replace(/^skills\s*:\s*/i, '').trim()
+  if (!raw) return ''
+  const trimmed = raw.replace(/[.!?]+$/g, '')
+  if (/^(?:i\s|my\s)/i.test(trimmed)) return `${trimmed}.`
+  if (/^(built|created|developed|designed|implemented|led|managed|maintained|improved|reduced|shipped|automated|analyzed|collaborated|prepared|documented|tracked|wrote|launched|migrated|optimized|tested|deployed|completed|earned|graduated|received)\b/i.test(trimmed)) {
+    return toCompleteSentence(trimmed)
+  }
+  const prefix = isSecond ? 'My background also includes ' : 'My background includes '
+  return `${prefix}${trimmed}.`
+}
+
 export function buildCoverLetter(
   job: Job,
   tailored: TailoredFact[],
@@ -642,8 +654,18 @@ export function buildCoverLetter(
       : 'required-override'
     : 'enabled-by-settings'
 
-  const contactLines = tailored.filter(t => t.section === 'contact')
-  const evidencePool = tailored.filter(t => t.section === 'experience' || t.section === 'projects' || t.section === 'other')
+  const verifiedTailored = tailored.filter(t => t.fact.verified && !t.fact.conflict)
+  const contactLines = verifiedTailored.filter(t => t.section === 'contact')
+  const primaryPool = verifiedTailored.filter(
+    t => t.section === 'experience' || t.section === 'projects' || t.section === 'other',
+  )
+  const fallbackPool =
+    primaryPool.length > 0
+      ? []
+      : verifiedTailored.filter(t => t.section === 'education' || t.section === 'certifications' || t.section === 'skills')
+  const usingFallback = primaryPool.length === 0 && fallbackPool.length > 0
+  const evidencePool = primaryPool.length > 0 ? primaryPool : fallbackPool
+
   if (evidencePool.length === 0) {
     return { include: false, reason: 'no-verified-claims', paragraphs: [] }
   }
@@ -665,12 +687,20 @@ export function buildCoverLetter(
   // Greeting
   pushUnique(`Dear ${job.company} Hiring Team,`, [], 'header')
 
-  // Body 1: strongest verified achievement written as a complete, non-fragment sentence.
-  pushUnique(toCompleteSentence(top1.fact.text), [top1.fact.id], 'cover-letter')
+  // Body 1: strongest verified achievement (or grounded education/certification/skills fact when experience is absent).
+  pushUnique(
+    usingFallback ? toFallbackCredentialSentence(top1, false) : toCompleteSentence(top1.fact.text),
+    [top1.fact.id],
+    'cover-letter',
+  )
 
-  // Body 2: second verified achievement if distinct.
+  // Body 2: second verified fact if distinct.
   if (top2) {
-    pushUnique(toCompleteSentence(top2.fact.text), [top2.fact.id], 'cover-letter')
+    pushUnique(
+      usingFallback ? toFallbackCredentialSentence(top2, true) : toCompleteSentence(top2.fact.text),
+      [top2.fact.id],
+      'cover-letter',
+    )
   }
 
   // Closing (direct call to action referencing the role, never "role team").

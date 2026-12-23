@@ -440,8 +440,18 @@ export async function draft(db: DB, job: Job, model: Model): Promise<Packet> {
         })
       includeCover = finalCoverParagraphs.length > 0
     } else {
-      warnings.push('Omitted cover letter: no validated candidate claim lines remained after post-edit verification.')
+      warnings.push(
+        job.coverRequired
+          ? 'BLOCKED: Required cover letter could not be exported because no validated candidate claim lines remained after post-edit verification.'
+          : 'Omitted cover letter: no validated candidate claim lines remained after post-edit verification.',
+      )
     }
+  } else if (job.coverRequired || currentSettings.cover) {
+    warnings.push(
+      job.coverRequired
+        ? 'BLOCKED: Required cover letter could not be generated because no verified non-contact candidate facts are available.'
+        : 'Cover letter omitted: no verified non-contact candidate facts are available.',
+    )
   }
 
   // 7. Answer matching (never invent answers)

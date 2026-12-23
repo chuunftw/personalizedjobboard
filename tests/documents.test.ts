@@ -696,3 +696,72 @@ test('extractCandidateName and cover-letter signoff bind provenance to matched n
   )
   assert.ok(!coverNoSignoff.paragraphs.some(p => /Sincerely,/i.test(p.text)))
 })
+
+test('education and certification-only verified facts produce grounded required cover letter and surface BLOCKED when impossible', async () => {
+  const { db } = setupTempEnv()
+  try {
+    saveProfile(db, {
+      files: [],
+      answers: {},
+      facts: [
+        { id: 'c1', text: 'Jordan Example | jordan@example.org', source: 'profile', verified: true },
+        { id: 'ed1', text: 'B.S. Computer Science, Meadow State University, 2026', source: 'transcript.pdf', verified: true },
+        { id: 'cert1', text: 'AWS Certified Cloud Practitioner (2025)', source: 'cert.pdf', verified: true },
+      ],
+    })
+    put(db, 'config', 'settings', { ...defaults, cover: false, cv: false } satisfies Settings)
+
+    const requiredCoverJob: Job = {
+      id: 'job-edu-cover',
+      title: 'Cloud Support Intern',
+      company: 'Horizon Cloud',
+      url: 'https://example.org/jobs/cloud',
+      source: 'fixture',
+      location: 'Remote',
+      description: 'AWS and computer science fundamentals.',
+      coverRequired: true,
+    }
+
+    const pkt = await draft(db, requiredCoverJob, async () => null)
+    assert.ok(pkt.files.some(f => f.name.startsWith('CoverLetter_') && f.name.endsWith('.pdf')))
+    assert.ok(pkt.files.some(f => f.name.startsWith('CoverLetter_') && f.name.endsWith('.docx')))
+    assert.ok(pkt.warnings.some(w => /requires one/i.test(w)))
+    assert.ok(!pkt.warnings.some(w => /BLOCKED:/i.test(w)))
+
+    const coverSection = pkt.text.split('COVER LETTER\n')[1] ?? ''
+    assert.match(coverSection, /B\.S\. Computer Science, Meadow State University, 2026\./)
+    assert.match(coverSection, /AWS Certified Cloud Practitioner \(2025\)\./)
+    assert.match(coverSection, /Sincerely,\nJordan Example/)
+    assert.ok(pkt.factIds.includes('ed1'))
+    assert.ok(pkt.factIds.includes('cert1'))
+
+    // Verify extracted cover letter PDF includes both grounded facts.
+    const coverPdfFile = pkt.files.find(f => f.name.startsWith('CoverLetter_') && f.name.endsWith('.pdf'))!
+    const coverPdfText = await extractPdfText(new Uint8Array(await download(db, pkt.id, coverPdfFile.name).arrayBuffer()))
+    assert.match(coverPdfText, /Meadow State University/)
+    assert.match(coverPdfText, /AWS Certified Cloud Practitioner/)
+
+    // Direct buildCoverLetter with zero usable non-contact verified facts reports no-verified-claims (never silently succeeds).
+    const emptyCover = buildCoverLetter(
+      requiredCoverJob,
+      [{ fact: { id: 'c1', text: 'Jordan Example | jordan@example.org', source: 'profile', verified: true }, section: 'contact', relevance: 0, matchedTerms: [] }],
+      { matchScore: 0, evidence: [], matched: [], partial: [], missing: [], formattingChecks: [], warnings: [] },
+      { ...defaults, cover: false },
+    )
+    assert.equal(emptyCover.include, false)
+    assert.equal(emptyCover.reason, 'no-verified-claims')
+
+    // End-to-end draft() with only contact line fails closed because no candidate claims exist.
+    saveProfile(db, {
+      files: [],
+      answers: {},
+      facts: [{ id: 'c1', text: 'Jordan Example | jordan@example.org', source: 'profile', verified: true }],
+    })
+    await assert.rejects(
+      () => draft(db, requiredCoverJob, async () => null),
+      /no verified, validated candidate claims/i,
+    )
+  } finally {
+    db.close()
+  }
+})
