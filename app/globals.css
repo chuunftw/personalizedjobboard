@@ -938,7 +938,13 @@ textarea {
   display: flex;
   align-items: center;
   gap: 8px;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
+  min-width: 0;
+}
+
+.job-title-line .score-pill,
+.job-title-line .tag {
+  flex-shrink: 0;
 }
 
 .job-title-trigger {
@@ -1616,6 +1622,7 @@ textarea {
 @media (max-width: 900px) {
   .app-shell {
     grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr);
   }
   .mobile-topbar {
     display: flex;
@@ -1676,5 +1683,18 @@ textarea {
   }
   .drawer {
     width: 100vw;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .status-dot.scanning,
+  .drawer {
+    animation: none;
+  }
+  .btn,
+  .nav-link,
+  .check-chip,
+  .sidebar {
+    transition: none;
   }
 }

@@ -106,7 +106,7 @@ export function DescriptionPopover({
             <p className="desc-popover-text">{excerpt}</p>
           ) : (
             <p className="desc-popover-missing">
-              No description published by this source.
+              No description published by this source
             </p>
           )}
           {href ? (

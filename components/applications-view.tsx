@@ -1,15 +1,19 @@
 'use client'
 
-import { useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { Application } from '../core/types'
 import { WorkerStatusBadge } from './app-shell'
 import { useBoard } from './board-context'
 import {
+  applicationStatusTone,
+  dedupeStatusOptions,
   filterApplications,
   formatDateTime,
   formatPay,
   formatShortDate,
   getGmailLink,
+  humanizeApplicationStatus,
+  humanizeSource,
   safeHref,
 } from './format'
 import {
@@ -22,14 +26,7 @@ import {
   SearchIcon,
 } from './icons'
 import { APPLICATION_STATUSES } from './types'
-
-function statusTone(status: string): string {
-  const s = status.toLowerCase()
-  if (s.includes('offer') || s.includes('interview')) return 'ok'
-  if (s.includes('reject') || s.includes('withdrawn')) return 'danger'
-  if (s.includes('queue')) return 'warn'
-  return ''
-}
+import { useDialogFocus } from './use-dialog-focus'
 
 export function ApplicationsView() {
   const { state, loading, addManualApplication, correctApplication } = useBoard()
@@ -47,12 +44,15 @@ export function ApplicationsView() {
   const [manualUrl, setManualUrl] = useState('')
   const [manualLocation, setManualLocation] = useState('')
   const [manualSource, setManualSource] = useState('manual')
-  const [manualStatus, setManualStatus] = useState<string>('Applied')
+  const [manualStatus, setManualStatus] = useState<string>('applied')
   const [manualDate, setManualDate] = useState(() => new Date().toISOString().slice(0, 10))
   const [addingManual, setAddingManual] = useState(false)
 
   const [correctionStatus, setCorrectionStatus] = useState('')
   const [savingCorrection, setSavingCorrection] = useState(false)
+  const drawerRef = useRef<HTMLDivElement>(null)
+  const closeBtnRef = useRef<HTMLButtonElement>(null)
+  const closeDetail = useCallback(() => setSelectedId(null), [])
 
   const applications = state?.applications ?? []
 
@@ -60,8 +60,8 @@ export function ApplicationsView() {
     () => Array.from(new Set(applications.map((app) => app.job.source).filter(Boolean))).sort(),
     [applications],
   )
-  const statuses = useMemo(
-    () => Array.from(new Set([...APPLICATION_STATUSES, ...applications.map((app) => app.status)])),
+  const statusOptions = useMemo(
+    () => dedupeStatusOptions(APPLICATION_STATUSES, applications),
     [applications],
   )
 
@@ -83,18 +83,11 @@ export function ApplicationsView() {
 
   useEffect(() => {
     if (selected) {
-      setCorrectionStatus(selected.status)
+      setCorrectionStatus((selected.outcome || selected.status).toLowerCase())
     }
-  }, [selected?.id, selected?.status])
+  }, [selected?.id, selected?.status, selected?.outcome])
 
-  useEffect(() => {
-    if (!selected) return
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') setSelectedId(null)
-    }
-    document.addEventListener('keydown', onKeyDown)
-    return () => document.removeEventListener('keydown', onKeyDown)
-  }, [selected])
+  useDialogFocus(Boolean(selected), drawerRef, closeDetail, closeBtnRef)
 
   const handleAddManual = async (event: React.FormEvent) => {
     event.preventDefault()
@@ -120,13 +113,15 @@ export function ApplicationsView() {
       setManualUrl('')
       setManualLocation('')
       setManualSource('manual')
-      setManualStatus('Applied')
+      setManualStatus('applied')
       setManualOpen(false)
     }
   }
 
   const handleSaveCorrection = async () => {
-    if (!selected || !correctionStatus || correctionStatus === selected.status) return
+    if (!selected || !correctionStatus) return
+    const current = (selected.outcome || selected.status).toLowerCase()
+    if (correctionStatus === current) return
     setSavingCorrection(true)
     await correctApplication(selected.id, correctionStatus)
     setSavingCorrection(false)
@@ -140,7 +135,7 @@ export function ApplicationsView() {
       <header className="page-header">
         <div>
           <h1 className="page-title">Applications</h1>
-          <p className="page-subtitle">Packets, receipts, and timelines.</p>
+          <p className="page-subtitle">Packets, receipts, and timelines</p>
         </div>
         <div className="header-actions">
           <WorkerStatusBadge />
@@ -229,9 +224,9 @@ export function ApplicationsView() {
                 value={manualStatus}
                 onChange={(e) => setManualStatus(e.target.value)}
               >
-                {APPLICATION_STATUSES.map((status) => (
-                  <option key={status} value={status}>
-                    {status}
+                {statusOptions.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
                   </option>
                 ))}
               </select>
@@ -286,7 +281,7 @@ export function ApplicationsView() {
           <option value="">All sources</option>
           {sources.map((src) => (
             <option key={src} value={src}>
-              {src}
+              {humanizeSource(src)}
             </option>
           ))}
         </select>
@@ -301,9 +296,9 @@ export function ApplicationsView() {
           onChange={(e) => setStatusFilter(e.target.value)}
         >
           <option value="">All statuses</option>
-          {statuses.map((st) => (
-            <option key={st} value={st}>
-              {st}
+          {statusOptions.map((opt) => (
+            <option key={opt.value} value={opt.value}>
+              {opt.label}
             </option>
           ))}
         </select>
@@ -329,7 +324,7 @@ export function ApplicationsView() {
           <div className="empty-state">
             <p className="empty-title">No applications match</p>
             <p className="empty-detail">
-              Adjust filters or add an application manually.
+              Adjust filters or add an application manually
             </p>
           </div>
         ) : (
@@ -361,9 +356,11 @@ export function ApplicationsView() {
                 >
                   <td style={{ fontWeight: 500 }}>{app.job.company}</td>
                   <td>{app.job.title}</td>
-                  <td style={{ color: 'var(--text-secondary)' }}>{app.job.source}</td>
+                  <td style={{ color: 'var(--text-secondary)' }}>{humanizeSource(app.job.source)}</td>
                   <td>
-                    <span className={`tag ${statusTone(app.status)}`}>{app.status}</span>
+                    <span className={`tag ${applicationStatusTone(app.outcome || app.status)}`}>
+                      {humanizeApplicationStatus(app.outcome || app.status)}
+                    </span>
                   </td>
                   <td className="mono" style={{ color: 'var(--text-secondary)' }}>
                     {formatShortDate(app.updated)}
@@ -387,6 +384,7 @@ export function ApplicationsView() {
           }}
         >
           <div
+            ref={drawerRef}
             className="drawer"
             role="dialog"
             aria-modal="true"
@@ -400,10 +398,11 @@ export function ApplicationsView() {
                 <p className="drawer-subtitle">{selected.job.title}</p>
               </div>
               <button
+                ref={closeBtnRef}
                 type="button"
                 className="btn btn-quiet btn-icon"
                 aria-label="Close application details"
-                onClick={() => setSelectedId(null)}
+                onClick={closeDetail}
               >
                 <CloseIcon size={18} />
               </button>
@@ -411,9 +410,15 @@ export function ApplicationsView() {
 
             <div className="drawer-body">
               <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
-                <span className={`tag ${statusTone(selected.status)}`}>{selected.status}</span>
-                {selected.outcome && <span className="tag">{selected.outcome}</span>}
-                <span className="tag">{selected.job.source}</span>
+                <span className={`tag ${applicationStatusTone(selected.status)}`}>
+                  {humanizeApplicationStatus(selected.status)}
+                </span>
+                {selected.outcome && (
+                  <span className={`tag ${applicationStatusTone(selected.outcome)}`}>
+                    {humanizeApplicationStatus(selected.outcome)}
+                  </span>
+                )}
+                <span className="tag">{humanizeSource(selected.job.source)}</span>
                 <span className="tag tabular">{formatPay(selected.job)}</span>
               </div>
 
@@ -464,16 +469,20 @@ export function ApplicationsView() {
                     value={correctionStatus}
                     onChange={(e) => setCorrectionStatus(e.target.value)}
                   >
-                    {statuses.map((st) => (
-                      <option key={st} value={st}>
-                        {st}
+                    {statusOptions.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
                       </option>
                     ))}
                   </select>
                   <button
                     type="button"
                     className="btn btn-primary"
-                    disabled={savingCorrection || !correctionStatus || correctionStatus === selected.status}
+                    disabled={
+                      savingCorrection ||
+                      !correctionStatus ||
+                      correctionStatus === (selected.outcome || selected.status).toLowerCase()
+                    }
                     onClick={() => void handleSaveCorrection()}
                   >
                     {savingCorrection ? 'Updating' : 'Update status'}

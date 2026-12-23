@@ -132,7 +132,7 @@ export function AttentionView() {
       <header className="page-header">
         <div>
           <h1 className="page-title">Needs attention</h1>
-          <p className="page-subtitle">Deadlines and open decisions.</p>
+          <p className="page-subtitle">Deadlines and open decisions</p>
         </div>
         <div className="header-actions">
           <WorkerStatusBadge />
@@ -157,7 +157,7 @@ export function AttentionView() {
             {dueSoon.length === 0 ? (
               <div className="card">
                 <p className="field-hint" style={{ margin: 0 }}>
-                  No upcoming deadlines.
+                  No upcoming deadlines
                 </p>
               </div>
             ) : (
@@ -186,7 +186,7 @@ export function AttentionView() {
             {decisions.length === 0 ? (
               <div className="card">
                 <p className="field-hint" style={{ margin: 0 }}>
-                  No open decisions.
+                  No open decisions
                 </p>
               </div>
             ) : (

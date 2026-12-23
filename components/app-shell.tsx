@@ -20,7 +20,7 @@ export function WorkerStatusBadge() {
 
   if ((apiError && !state) || state?.workerOnline === false) {
     return (
-      <div className="worker-badge" role="status" aria-live="polite">
+      <div className="worker-badge">
         <span className="status-dot offline" aria-hidden="true" />
         <span>Worker offline</span>
       </div>
@@ -28,7 +28,7 @@ export function WorkerStatusBadge() {
   }
   if (!state) {
     return (
-      <div className="worker-badge" role="status" aria-live="polite">
+      <div className="worker-badge">
         <span className="status-dot" aria-hidden="true" />
         <span>Loading worker</span>
       </div>
@@ -36,7 +36,7 @@ export function WorkerStatusBadge() {
   }
   if (state.scanning) {
     return (
-      <div className="worker-badge" role="status" aria-live="polite">
+      <div className="worker-badge">
         <span className="status-dot scanning" aria-hidden="true" />
         <span>Scanning feeds</span>
       </div>
@@ -44,14 +44,14 @@ export function WorkerStatusBadge() {
   }
   if (state.settings.paused) {
     return (
-      <div className="worker-badge" role="status" aria-live="polite">
+      <div className="worker-badge">
         <span className="status-dot paused" aria-hidden="true" />
         <span>Worker paused</span>
       </div>
     )
   }
   return (
-    <div className="worker-badge" role="status" aria-live="polite">
+    <div className="worker-badge">
       <span className="status-dot active" aria-hidden="true" />
       <span>
         Next scan <span className="mono">{formatCountdown(state.nextScan, nowMs)}</span>
@@ -88,6 +88,15 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
   const isLive = Boolean(state?.settings.live)
   const workerOffline = Boolean((apiError && !state) || state?.workerOnline === false)
+  const workerStatusAnnouncement = workerOffline
+    ? 'Worker offline'
+    : state?.scanning
+      ? 'Scanning feeds'
+      : state?.settings.paused
+        ? 'Worker paused'
+        : state
+          ? 'Worker active'
+          : 'Connecting to worker'
   const spent = typeof state?.usage.spent === 'number' ? state.usage.spent : 0
   const limit = typeof state?.usage.limit === 'number' ? state.usage.limit : 0
 
@@ -239,6 +248,10 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         )}
         {children}
       </main>
+
+      <div className="sr-only" role="status" aria-live="polite" aria-atomic="true">
+        {workerStatusAnnouncement}
+      </div>
 
       <div className="toast-region" aria-live="polite" aria-atomic="true">
         {toasts.map((toast) => (

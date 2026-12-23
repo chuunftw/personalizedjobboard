@@ -120,7 +120,7 @@ export function SettingsView() {
       <header className="page-header" style={{ marginBottom: 4 }}>
         <div>
           <h1 className="page-title">Settings</h1>
-          <p className="page-subtitle">Filters, feeds, automation, budget, and Gmail.</p>
+          <p className="page-subtitle">Filters, feeds, automation, budget, and Gmail</p>
         </div>
         <div className="header-actions">
           <WorkerStatusBadge />
@@ -168,17 +168,21 @@ export function SettingsView() {
                 </legend>
                 <div className="checkbox-grid">
                   {ROLE_FAMILIES.map((family) => {
-                    const checked = (draft.filters.families ?? []).includes(family)
+                    const checked = (draft.filters.families ?? []).some(
+                      (v) => v.toLowerCase() === family.value,
+                    )
                     return (
-                      <label key={family} className={`check-chip${checked ? ' selected' : ''}`}>
+                      <label key={family.value} className={`check-chip${checked ? ' selected' : ''}`}>
                         <input
                           type="checkbox"
                           checked={checked}
                           onChange={() =>
-                            updateFilters({ families: toggleListValue(draft.filters.families, family) })
+                            updateFilters({
+                              families: toggleListValue(draft.filters.families, family.value),
+                            })
                           }
                         />
-                        <span>{family}</span>
+                        <span>{family.label}</span>
                       </label>
                     )
                   })}
@@ -192,17 +196,21 @@ export function SettingsView() {
                   </legend>
                   <div className="checkbox-grid">
                     {EXPERIENCE_LEVELS.map((level) => {
-                      const checked = (draft.filters.levels ?? []).includes(level)
+                      const checked = (draft.filters.levels ?? []).some(
+                        (v) => v.toLowerCase() === level.value,
+                      )
                       return (
-                        <label key={level} className={`check-chip${checked ? ' selected' : ''}`}>
+                        <label key={level.value} className={`check-chip${checked ? ' selected' : ''}`}>
                           <input
                             type="checkbox"
                             checked={checked}
                             onChange={() =>
-                              updateFilters({ levels: toggleListValue(draft.filters.levels, level) })
+                              updateFilters({
+                                levels: toggleListValue(draft.filters.levels, level.value),
+                              })
                             }
                           />
-                          <span>{level}</span>
+                          <span>{level.label}</span>
                         </label>
                       )
                     })}
@@ -215,19 +223,21 @@ export function SettingsView() {
                   </legend>
                   <div className="checkbox-grid">
                     {EMPLOYMENT_TYPES.map((emp) => {
-                      const checked = (draft.filters.employment ?? []).includes(emp)
+                      const checked = (draft.filters.employment ?? []).some(
+                        (v) => v.toLowerCase() === emp.value,
+                      )
                       return (
-                        <label key={emp} className={`check-chip${checked ? ' selected' : ''}`}>
+                        <label key={emp.value} className={`check-chip${checked ? ' selected' : ''}`}>
                           <input
                             type="checkbox"
                             checked={checked}
                             onChange={() =>
                               updateFilters({
-                                employment: toggleListValue(draft.filters.employment, emp),
+                                employment: toggleListValue(draft.filters.employment, emp.value),
                               })
                             }
                           />
-                          <span>{emp}</span>
+                          <span>{emp.label}</span>
                         </label>
                       )
                     })}
@@ -442,7 +452,7 @@ export function SettingsView() {
                 <span className="field-label">Allowlisted feed URLs (one per line)</span>
                 <textarea
                   className="textarea mono"
-                  placeholder="https://boards.example.org/engineering.json"
+                  placeholder="greenhouse:company"
                   value={feedsText}
                   onChange={(e) => {
                     setDirty(true)
@@ -457,10 +467,10 @@ export function SettingsView() {
                   <input
                     className="input tabular"
                     type="number"
-                    min={5}
+                    min={1}
                     value={draft.intervalMinutes}
                     onChange={(e) =>
-                      update({ intervalMinutes: Math.max(5, Number(e.target.value) || 60) })
+                      update({ intervalMinutes: Math.max(1, Number(e.target.value) || 60) })
                     }
                   />
                 </label>
@@ -533,7 +543,7 @@ export function SettingsView() {
               <div className="toggle-row">
                 <div>
                   <div className="field-label">Auto-queue eligible matches</div>
-                  <div className="field-hint">Queues packets for matching roles up to the daily cap.</div>
+                  <div className="field-hint">Queues packets for matching roles up to the daily cap (external postings hand off manually)</div>
                 </div>
                 <label className="checkbox-row">
                   <input
@@ -646,6 +656,7 @@ export function SettingsView() {
                   value={draft.label}
                   onChange={(e) => update({ label: e.target.value })}
                 />
+                <span className="field-hint">Required before OAuth sync fetches messages</span>
               </label>
               <label className="field">
                 <span className="field-label">Lookback window (days)</span>
@@ -653,10 +664,10 @@ export function SettingsView() {
                   className="input tabular"
                   type="number"
                   min={1}
-                  max={365}
+                  max={90}
                   value={draft.lookbackDays}
                   onChange={(e) =>
-                    update({ lookbackDays: Math.max(1, Number(e.target.value) || 7) })
+                    update({ lookbackDays: Math.min(90, Math.max(1, Number(e.target.value) || 7)) })
                   }
                 />
               </label>
@@ -670,7 +681,7 @@ export function SettingsView() {
                     {gmailLastSync ? ` · Last sync ${formatDateTime(gmailLastSync)}` : ''}
                   </>
                 ) : (
-                  'Credentials come from server environment variables.'
+                  'Credentials come from server environment variables'
                 )}
               </div>
 
