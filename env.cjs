@@ -1,0 +1,5 @@
+const {existsSync} = require('node:fs')
+const {join} = require('node:path')
+const {homedir} = require('node:os')
+const file = join(process.env.BOARD_HOME || join(homedir(), '.personal-job-board'), 'local.env')
+if (existsSync(file)) process.loadEnvFile(file)
