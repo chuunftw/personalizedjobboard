@@ -27,17 +27,22 @@ export function safeSegment(input: string): string {
   return cleaned.slice(0, 120)
 }
 
+export function sanitizeFileSegment(input: string, fallback = 'segment', maxLen = 40): string {
+  const cleaned = input
+    .replace(/[^a-zA-Z0-9_-]+/g, '_')
+    .replace(/_+/g, '_')
+    .replace(/^[_-]+|[_-]+$/g, '')
+    .slice(0, maxLen)
+    .replace(/[_-]+$/g, '')
+  return cleaned || fallback
+}
+
 export function sanitizeFileName(name: string, fallbackExt = ''): string {
   const base = basename(name.replace(/\\/g, '/'))
   const dot = base.lastIndexOf('.')
   const stem = dot > 0 ? base.slice(0, dot) : base
   const ext = dot > 0 ? base.slice(dot).toLowerCase().replace(/[^a-z0-9.]/g, '') : fallbackExt
-  const safeStem = stem
-    .replace(/[^a-zA-Z0-9_-]+/g, '_')
-    .replace(/_+/g, '_')
-    .replace(/^[_-]+|[_-]+$/g, '')
-    .slice(0, 80)
-  return `${safeStem || 'document'}${ext}`
+  return `${sanitizeFileSegment(stem, 'document', 80)}${ext}`
 }
 
 export function resolveInside(dir: string, name: string): string {

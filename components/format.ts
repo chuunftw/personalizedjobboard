@@ -185,6 +185,13 @@ export function splitLines(value: string): string[] {
     .filter(Boolean)
 }
 
+export function localDateKey(date: Date): string {
+  const year = date.getFullYear()
+  const month = String(date.getMonth() + 1).padStart(2, '0')
+  const day = String(date.getDate()).padStart(2, '0')
+  return `${year}-${month}-${day}`
+}
+
 export type ApplicationFilter = {
   search?: string
   source?: string
@@ -210,7 +217,10 @@ export function filterApplications(
         if (appStatus !== status && appOutcome !== status) return false
       }
       if (datePrefix) {
-        const updatedDay = app.updated.slice(0, 10)
+        const parsed = Date.parse(app.updated)
+        const updatedDay = Number.isNaN(parsed)
+          ? app.updated.slice(0, 10)
+          : localDateKey(new Date(parsed))
         if (updatedDay !== datePrefix) return false
       }
       if (query) {

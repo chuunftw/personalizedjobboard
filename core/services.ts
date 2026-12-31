@@ -1,6 +1,6 @@
 import {get,settings,type DB} from './store'
 import type {Job, Alert} from './types'
-import {scan,search,evaluateJob,keywordScore} from '../discovery'
+import {scan,search,evaluateJob,fitScore} from '../discovery'
 import {createModel} from '../providers'
 import {draft,profile} from '../documents'
 
@@ -10,7 +10,9 @@ export function hooks(db:DB){
     if(!current || current.closed || current.url!==job.url) return false
     const filters=settings(db).filters
     if(!evaluateJob(current,filters).passed) return false
-    return !filters.minScore || keywordScore(current,filters.query||'',filters).score>=filters.minScore
+    if(!filters.minScore) return true
+    const fit=await fitScore(db,current,filters.query||'',filters)
+    return fit.score>=filters.minScore
   }
   return {
     eligible,

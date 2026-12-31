@@ -147,7 +147,7 @@ test('filterApplications matches status against both status and outcome and dedu
 })
 
 test('filterApplications searches company/role/source/date/status and extracts Gmail link', () => {
-  const state = createSyntheticBoardState(Date.parse('2026-12-22T12:00:00.000Z'))
+  const state = createSyntheticBoardState(new Date(2026, 11, 22, 12, 0, 0).getTime())
   const bySource = filterApplications(state.applications, { source: 'Greenhouse' })
   assert.equal(bySource.length, 1)
   assert.equal(bySource[0].job.company, 'Willow Labs')

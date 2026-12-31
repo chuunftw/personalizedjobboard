@@ -1,7 +1,8 @@
 import {test} from 'node:test'
 import assert from 'node:assert/strict'
 import {randomBytes} from 'node:crypto'
-import {openStore,put} from '../core/store'
+import {list,openStore,put} from '../core/store'
+import {hooks} from '../core/services'
 import {defaults,type Alert,type Job} from '../core/types'
 import {
  createAuthUrl,
@@ -584,6 +585,50 @@ test('job alert subjects forward as leads while app updates keep precedence and 
   for(const tbl of ['records','worker_alert_dedup','worker_attention_meta','worker_app_meta','gmail_auth']){
    const dump=JSON.stringify(db.prepare(`SELECT * FROM ${tbl}`).all())
    assert.ok(!dump.includes('example.org/jobs/999'),`Raw HTML link leaked in ${tbl}`)
+  }
+ }finally{db.close()}
+})
+
+test('Gmail digests keep each listing with its own URL through discovery and replay',async()=>{
+ const db=openStore(':memory:')
+ const env=makeEnv()
+ const now=()=>new Date('2026-12-20T12:00:00Z')
+ const digests=[
+  {subject:'Your LinkedIn job alert for engineering',from:'alerts@linkedin.example.com',html:
+   '<p><a href="https://www.linkedin.com/jobs/view/100001">Software Engineer - Pine Labs - Boston</a></p>'+
+   '<p><a href="https://www.linkedin.com/jobs/view/100002">Data Analyst - Oak Labs - Austin</a></p>'},
+  {subject:'Indeed Job Alert: Design',from:'alerts@indeed.example.com',html:
+   '<div><a href="https://www.indeed.com/viewjob?jk=abc123">UX Designer</a>Maple Studio - Seattle</div>'+
+   '<div><a href="https://www.indeed.com/viewjob?jk=def456">SRE</a>Elm Design - Chicago</div>'},
+ ]
+ const fetchImpl:typeof fetch=async input=>{
+  const url=new URL(String(input))
+  if(url.pathname==='/token') return jsonResponse({access_token:'fixture',scope:GMAIL_READONLY_SCOPE,expires_in:3600})
+  if(url.pathname.endsWith('/profile')) return jsonResponse({emailAddress:env.GMAIL_EXPECTED_EMAIL})
+  if(url.pathname.endsWith('/messages')) return jsonResponse({messages:[{id:'0'},{id:'1'}]})
+  const id=url.pathname.split('/').pop()!
+  const {subject,from,html}=digests[Number(id)]
+  const body='<p>private-marker greeting</p>'+html+'<p>private-marker footer</p><a href="https://example.org/jobs/unsubscribe?key=private-marker">Unsubscribe</a>'
+  return jsonResponse({id,payload:{mimeType:'text/html',body:{data:Buffer.from(body).toString('base64url')},
+   headers:[{name:'Subject',value:subject},{name:'From',value:from}]}})
+ }
+ try{
+  put(db,'config','settings',{...defaults,label:'Careers'})
+  const stateParam=new URL(createAuthUrl(db,{env,now}).url).searchParams.get('state')!
+  await handleCallback(db,{code:'fixture',state:stateParam},{env,now,fetchImpl})
+  const opts={env,now,fetchImpl,onLeads:hooks(db).alerts}
+  assert.equal((await syncLeads(db,opts)).length,2)
+  assert.equal((await syncLeads(db,opts)).length,0)
+  const jobs=list<Job>(db,'jobs')
+  assert.doesNotMatch(jobs.find(j=>j.company==='Elm Design')?.description??'',/Maple Studio/)
+  assert.deepEqual(jobs.map(j=>[j.title,j.company,j.url]).sort(),[
+   ['Data Analyst','Oak Labs','https://www.linkedin.com/jobs/view/100002'],
+   ['SRE','Elm Design','https://www.indeed.com/viewjob?jk=def456'],
+   ['Software Engineer','Pine Labs','https://www.linkedin.com/jobs/view/100001'],
+   ['UX Designer','Maple Studio','https://www.indeed.com/viewjob?jk=abc123'],
+  ])
+  for(const table of ['records','worker_alert_dedup','worker_attention_meta','worker_app_meta','gmail_auth']){
+   assert.doesNotMatch(JSON.stringify(db.prepare(`SELECT * FROM ${table}`).all()),/private-marker|<a href|Unsubscribe/)
   }
  }finally{db.close()}
 })

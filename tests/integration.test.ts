@@ -3,7 +3,8 @@ import assert from 'node:assert/strict'
 import {openStore,list,put} from '../core/store'
 import {defaults,type Job} from '../core/types'
 import {hooks} from '../core/services'
-import {tick,state,syncLeads} from '../worker'
+import {enqueue,tick,state,syncLeads} from '../worker'
+import {dryRun,sample} from '../core/demo'
 import {search} from '../discovery'
 
 test('both alert paths import job leads once without creating mail decisions',async()=>{
@@ -29,6 +30,23 @@ test('both alert paths import job leads once without creating mail decisions',as
     assert.deepEqual(results.jobs.map(j=>j.company),['Maple Cloud'])
     for(const job of list<Job>(db,'jobs')) assert.equal(await services.eligible(job),job.company==='Maple Cloud')
   } finally {db.close()}
+})
+test('a scheduled scan preserves the search score before a queued dry run and respects new blocks',async()=>{
+  for(const blocked of [false,true]){
+    const db=openStore(':memory:')
+    try {
+      const packet=dryRun(db)
+      const filters={query:'frontend',minScore:80}
+      put(db,'config','settings',{...defaults,filters})
+      const {jobs}=await search(db,filters.query,filters,false,async()=>({scores:{[sample.id]:94}}))
+      assert.equal(jobs[0].score,94)
+      enqueue(db,jobs[0],packet)
+      if(blocked) put(db,'config','settings',{...defaults,filters:{...filters,blocked:[sample.company]}})
+      const result=await tick(db,hooks(db),{alerts:[]})
+      assert.equal(result.scanned,true)
+      assert.equal(state(db).applications[0].status,blocked?'ineligible':'applied')
+    } finally {db.close()}
+  }
 })
 test('automatic preparation skips profiles with no usable verified facts',async()=>{
   const db=openStore(':memory:')

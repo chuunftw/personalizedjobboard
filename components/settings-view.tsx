@@ -411,31 +411,40 @@ export function SettingsView() {
                 </label>
               </div>
 
-              <div style={{ display: 'flex', gap: 20, flexWrap: 'wrap' }}>
-                <label className="checkbox-row">
-                  <input
-                    type="checkbox"
-                    checked={Boolean(draft.filters.exclusivePay)}
-                    onChange={(e) => updateFilters({ exclusivePay: e.target.checked })}
-                  />
-                  <span>Strictly over minimum pay</span>
-                </label>
-                <label className="checkbox-row">
-                  <input
-                    type="checkbox"
-                    checked={draft.filters.allowUnknown !== false}
-                    onChange={(e) => updateFilters({ allowUnknown: e.target.checked })}
-                  />
-                  <span>Include postings with unknown pay</span>
-                </label>
-                <label className="checkbox-row">
-                  <input
-                    type="checkbox"
-                    checked={Boolean(draft.filters.strict)}
-                    onChange={(e) => updateFilters({ strict: e.target.checked })}
-                  />
-                  <span>Require strict filter match</span>
-                </label>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                <div style={{ display: 'flex', gap: 20, flexWrap: 'wrap' }}>
+                  <label className="checkbox-row">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(draft.filters.exclusivePay)}
+                      onChange={(e) => updateFilters({ exclusivePay: e.target.checked })}
+                    />
+                    <span>Strictly over minimum pay</span>
+                  </label>
+                  <label className="checkbox-row">
+                    <input
+                      type="checkbox"
+                      checked={!draft.filters.strict && draft.filters.allowUnknown !== false}
+                      disabled={Boolean(draft.filters.strict)}
+                      aria-describedby={draft.filters.strict ? 'settings-unknown-pay-hint' : undefined}
+                      onChange={(e) => updateFilters({ allowUnknown: e.target.checked })}
+                    />
+                    <span>Include postings with unknown pay</span>
+                  </label>
+                  <label className="checkbox-row">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(draft.filters.strict)}
+                      onChange={(e) => updateFilters({ strict: e.target.checked })}
+                    />
+                    <span>Require strict filter match</span>
+                  </label>
+                </div>
+                {draft.filters.strict && (
+                  <p id="settings-unknown-pay-hint" className="field-hint" style={{ margin: 0 }}>
+                    Strict mode excludes jobs missing values for active filters, including pay, currency, or period. Turn off strict mode to include unknown pay.
+                  </p>
+                )}
               </div>
             </div>
           </section>

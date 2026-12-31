@@ -34,7 +34,7 @@ export type AtsEvidence = {
 }
 
 export type AtsReport = {
-  matchScore: number
+  matchScore: number | null
   evidence: AtsEvidence[]
   matched: string[]
   partial: string[]
@@ -377,7 +377,7 @@ export function analyzeAtsEvidence(
   const total = keywords.length
   const matchScore =
     total === 0
-      ? 100
+      ? null
       : Math.round(((matched.length + partial.length * 0.5) / total) * 100)
 
   // Keyword stuffing guard (> 6 occurrences of one term).

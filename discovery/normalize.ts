@@ -317,9 +317,9 @@ export function extractMode(title?: string, location?: string, description?: str
   if (/\b(?:on-?site|onsite|in-?office|in-?person)\b/.test(primary)) return 'On-site'
 
   const desc = (description ?? '').toLowerCase()
-  if (/\b(?:not remote|no remote|remote work (?:is )?not|on-?site only|in-?office only|5 days (?:a week )?in (?:the )?office)\b/.test(desc)) return 'On-site'
+  if (/\b(?:not\s+(?:a\s+)?remote|no remote|never\s+(?:a\s+)?remote|non-remote|remote work (?:is )?not|on-?site only|in-?office only|5 days (?:a week )?in (?:the )?office)\b/.test(desc)) return 'On-site'
   if (/\bhybrid\b/.test(desc)) return 'Hybrid'
-  if (/\b(?:fully remote|100% remote|remote[- ]first|remote position|remote role|work remotely|work from home)\b|\bremote\s*[-–(]|·\s*remote\b/.test(desc)) return 'Remote'
+  if (/\b(?:fully remote|100% remote|remote[- ]first|work remotely|work from home)\b|\bremote\s+(?:(?:test|qa)\s+)?(?:position|role)\b(?!\s+(?:is\s+)?(?:not\s+(?:available|offered|permitted|allowed|possible|supported|an?\s+option)|unavailable)\b)|\bremote\s*[-–(]|·\s*remote\b/.test(desc)) return 'Remote'
   if (/\b(?:on-?site|onsite|in-?office)\b/.test(desc)) return 'On-site'
   return undefined
 }

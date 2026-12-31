@@ -16,11 +16,14 @@ import {
 } from './gmail'
 import {
  ackLeadHashes,
+ applyMatchedAlert,
  applyStatusOrOutcome,
+ asAlertEvent,
  createAttention,
  deleteAttention,
  OUTCOME_SET,
  processAlerts,
+ readPendingMatch,
  recordAppIdentifiers,
 } from './matcher'
 import {delMeta,ensureWorkerSchema,getMeta,setMeta,withImmediateTx} from './schema'
@@ -249,6 +252,27 @@ export function manual(db:DB,job:Job,status:string,date:string,opts?:{now?:strin
  })
 }
 
+function queueForRetry(
+ db:DB,
+ app:Application,
+ nowIso:string,
+ note:string,
+ previousStatus:string,
+ redraftAlways=false,
+):void{
+ applyStatusOrOutcome(app,'queued',nowIso,note)
+ put(db,'applications',app.id,app)
+ if(redraftAlways||previousStatus==='needs_answers'){
+  setMeta(db,`redraft:${app.id}`,'1')
+  const stale=db.prepare(
+   `SELECT attention_id FROM worker_attention_meta WHERE kind='needs_answers' AND app_id=?`,
+  ).all(app.id)
+  for(const row of stale){
+   deleteAttention(db,String(row.attention_id))
+  }
+ }
+}
+
 export function correct(db:DB,id:string,status:string,opts?:{now?:string}):Application{
  ensureWorkerSchema(db)
  const nowIso=isoNow(opts)
@@ -256,19 +280,9 @@ export function correct(db:DB,id:string,status:string,opts?:{now?:string}):Appli
  return withImmediateTx(db,()=>{
   const app=get<Application|null>(db,'applications',id,null)
   if(!app) throw new Error(`Application not found: ${id}`)
-  applyStatusOrOutcome(app,normalized,nowIso,`Manual correction: ${normalized}`)
-  put(db,'applications',app.id,app)
-
-  if(normalized==='applied'){
-   db.prepare(`
-    UPDATE worker_attempts
-    SET status='succeeded', receipt=COALESCE(receipt,'manual-confirmed'), updated_at=?
-    WHERE job_id=? AND status='uncertain'
-   `).run(nowIso,app.job.id)
-  }else if(normalized==='queued'){
-   if(app.status==='needs_answers'){
-    setMeta(db,`redraft:${app.id}`,'1')
-   }
+  const previousStatus=app.status
+  if(normalized==='queued'){
+   queueForRetry(db,app,nowIso,`Manual correction: ${normalized}`,previousStatus)
    db.prepare(`
     UPDATE worker_attempts
     SET status='failed_transient', next_retry_at=?, updated_at=?
@@ -276,12 +290,22 @@ export function correct(db:DB,id:string,status:string,opts?:{now?:string}):Appli
    `).run(nowIso,nowIso,app.job.id)
    const mx=maxAttemptNo(db,app.job.id)
    if(mx>0) setMeta(db,`requeue_after:${app.job.id}`,String(mx))
-  }else if(normalized==='failed'){
-   db.prepare(`
-    UPDATE worker_attempts
-    SET status='failed_permanent', updated_at=?
-    WHERE job_id=? AND status='uncertain'
-   `).run(nowIso,app.job.id)
+  }else{
+   applyStatusOrOutcome(app,normalized,nowIso,`Manual correction: ${normalized}`)
+   put(db,'applications',app.id,app)
+   if(normalized==='applied'){
+    db.prepare(`
+     UPDATE worker_attempts
+     SET status='succeeded', receipt=COALESCE(receipt,'manual-confirmed'), updated_at=?
+     WHERE job_id=? AND status='uncertain'
+    `).run(nowIso,app.job.id)
+   }else if(normalized==='failed'){
+    db.prepare(`
+     UPDATE worker_attempts
+     SET status='failed_permanent', updated_at=?
+     WHERE job_id=? AND status='uncertain'
+    `).run(nowIso,app.job.id)
+   }
   }
   return app
  })
@@ -379,20 +403,20 @@ export function resolve(
     }
     const app=get<Application|null>(db,'applications',choice,null)
     if(!app) throw new Error(`Application not found: ${choice}`)
-    if(proposed&&proposed!=='unknown'){
-     applyStatusOrOutcome(app,proposed,nowIso,`Manually matched alert: ${proposed}`)
-     put(db,'applications',app.id,app)
+    const pending=readPendingMatch(db,id)
+    const matched=pending??{
+     source:'email' as const,
+     event:asAlertEvent(proposed),
+     date:nowIso,
+     due:att.due,
+     emailUrl:att.url,
     }
-    updatedApp=app
+    updatedApp=applyMatchedAlert(db,app,matched,nowIso).app
    }
   }else if(kind==='needs_answers'&&appId&&choice==='retry'){
    const app=get<Application|null>(db,'applications',appId,null)
    if(app){
-    app.status='queued'
-    app.updated=nowIso
-    app.events=[...app.events,{at:nowIso,text:'Re-queued after answers update'}]
-    put(db,'applications',app.id,app)
-    setMeta(db,`redraft:${app.id}`,'1')
+    queueForRetry(db,app,nowIso,'Re-queued after answers update',app.status,true)
     updatedApp=app
    }
   }

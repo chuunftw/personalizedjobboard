@@ -23,6 +23,27 @@ From `discovery/index.ts`:
   - Enforces all explicit criteria strictly in code (closed status, blocked terms, posting age, term distinct from posting date, employment, level, role family, mode, location, remote regional eligibility, salary/currency/period, unknown policy).
   - Ranks passing jobs with `model('rank', { query, jobs })` (0–100 scores) with deterministic keyword + related-role/skills fallback, attaching concrete evidence reasons.
   - Enforces `minScore` after final ranking.
+- `fitScore(db, job, query, filters, opts?) => Promise<{ score, provenance, reason, evidence, cached }>`
+  - Shared single fit-score source used by both `search()` and worker `hooks(db).eligible(job)` across processes.
+  - Preserves provenance as `'semantic'` (`Semantic rank: <score>/100 (model)`) or `'keyword'` (`Keyword rank: <score>/100`).
+  - Persists validated semantic scores in the SQLite `fit_scores` bucket (never trusting client-supplied `job.score`/`job.reasons`).
+  - Keyword fallbacks are never cached so transient model failures, missing keys, or model-less background polls cannot poison the cache.
+
+## Fit Score Cache & Invalidation Rule
+
+Cache key (`fitScoreCacheKey`) is a versioned SHA-256 hash (`fit-<sha256>`) over:
+- **Provider & model**: `settings.provider` (`mock` / `openai` / `gemini`) and `OPENAI_MODEL` / `GEMINI_MODEL` (or `'default'`).
+- **Effective query**: `query.trim() || filters.query?.trim() || ''`, so default search `''` with `filters.query` matches an explicit search with the same query.
+- **Score-relevant preferences**: normalized, deduplicated, sorted `filters.families`.
+- **Verified profile**: sorted `{ id, text }` of verified, non-conflicting facts from `profile/current`.
+- **Job ranking content**: `id`, `title`, `company`, `location`, `mode`, `term`, `employment`, `level`, `pay`, `currency`, `period`, `posted`, `description`.
+
+Changes to any input above immediately invalidate the cache key. Operational settings (`paused`, `intervalMinutes`, `dailyCap`, `autoApply`, `feeds`, `monthlyUSD`, etc.), `minScore`, hard-filter fields, unverified/conflicting facts, `profile.answers`, `job.score`, `job.reasons`, and `job.closed` are excluded from the key — hard requirements are always rechecked live on the latest persisted job and filters via `evaluateJob` and `eligible`.
+
+Reuse policy (single policy across all providers, including `mock`, `openai`, and `gemini`):
+- Cache hits short-circuit `model('rank', ...)` for every caller (interactive search, worker scans, background search, `state`, and `hooks(db).eligible(job)`), preserving semantic score and provenance and avoiding repeated model calls.
+- On a cold cache (or after invalidation), only callers that explicitly pass a `model` (interactive search and worker scans) call `model('rank', ...)`. Model-less callers (background search, `state`, and `hooks(db).eligible(job)`) never initiate model calls and all fall back to the same deterministic `keywordScore`.
+- On a warm cache, a failing/null model never overrides or disagrees with the cached semantic score used by search and worker eligibility.
 
 ## Feed Configuration (`settings.feeds`)
 

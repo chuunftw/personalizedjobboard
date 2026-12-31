@@ -363,16 +363,18 @@ function stripHtml(html:string):string{
  return html
   .replace(/<style[\s\S]*?<\/style>/gi,' ')
   .replace(/<script[\s\S]*?<\/script>/gi,' ')
+  .replace(/\s+/g,' ')
   .replace(/<a\b[^>]*href=["'](https?:\/\/[^"'<>]+)["'][^>]*>([\s\S]*?)<\/a>/gi,(_m,href:string,inner:string)=>{
    const text=inner.replace(/<[^>]+>/g,' ').replace(/\s+/g,' ').trim()
    const cleanHref=href.replace(/&amp;/gi,'&').trim()
-   if(!text) return ` ${cleanHref} `
-   if(text.includes(cleanHref)) return ` ${text} `
-   return ` ${text} (${cleanHref}) `
+   // Discovery reads one link per line and looks for the employer on the next line.
+   if(!text||text.includes(cleanHref)) return `\n${text||cleanHref}\n`
+   return `\n${text} (${cleanHref})\n`
   })
+  .replace(/<\/(?:p|div|li|tr)>|<br\s*\/?>/gi,'\n')
   .replace(/<[^>]+>/g,' ')
   .replace(/&amp;/gi,'&')
-  .replace(/\s+/g,' ')
+  .replace(/ +/g,' ')
   .trim()
 }
 

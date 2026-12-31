@@ -24,7 +24,13 @@ import {
   validateClaims,
   verifyPdfExtractionOrder,
 } from '../documents/index'
-import { buildCoverLetter, extractCandidateName } from '../documents/skills'
+import {
+  analyzeAtsEvidence,
+  buildCoverLetter,
+  extractCandidateName,
+  extractJobKeywords,
+} from '../documents/skills'
+import { resolveInside, sanitizeFileName, sanitizeFileSegment } from '../documents/storage'
 
 const tempHomes: string[] = []
 
@@ -761,6 +767,218 @@ test('education and certification-only verified facts produce grounded required 
       () => draft(db, requiredCoverJob, async () => null),
       /no verified, validated candidate claims/i,
     )
+  } finally {
+    db.close()
+  }
+})
+
+test('export filenames sanitize employer and role segments before assembly while preserving path protections', async () => {
+  const { db, homeDir } = setupTempEnv()
+  try {
+    // Existing basename/path protections on sanitizeFileName and resolveInside remain intact.
+    assert.equal(sanitizeFileName('../../evil/path.pdf'), 'path.pdf')
+    assert.equal(sanitizeFileName('..\\..\\evil\\path.docx'), 'path.docx')
+    assert.throws(() => resolveInside(homeDir, '../secret.txt'), /Invalid file name/)
+    assert.throws(() => resolveInside(homeDir, 'a/b.pdf'), /Invalid file name/)
+    assert.throws(() => resolveInside(homeDir, 'a\\b.pdf'), /Invalid file name/)
+    assert.throws(() => resolveInside(homeDir, 'a..b.pdf'), /Invalid file name/)
+
+    // Reserved punctuation, slashes, backslashes, dots, and empty-after-cleaning fallbacks.
+    assert.equal(sanitizeFileSegment('AI/ML Engineer', 'role', 28), 'AI_ML_Engineer')
+    assert.equal(sanitizeFileSegment('UI\\UX Designer', 'role', 28), 'UI_UX_Designer')
+    assert.equal(sanitizeFileSegment('Acme Inc.: <A|B*?"C>..', 'company', 28), 'Acme_Inc_A_B_C')
+    assert.equal(sanitizeFileSegment('///\\\\:*?"<>|..', 'company', 28), 'company')
+    assert.equal(sanitizeFileSegment('Node.js / R&D', 'role', 28), 'Node_js_R_D')
+
+    saveProfile(db, {
+      files: [],
+      answers: {},
+      facts: [
+        { id: 'c1', text: 'Alex Sample | alex@example.org | (555) 010-1234', source: 'profile', verified: true },
+        { id: 's1', text: 'Skills: Python, TypeScript, React, SQL', source: 'profile', verified: true },
+        { id: 'e1', text: 'Built Python ML evaluation scripts and TypeScript UI tools in 2025.', source: 'resume.pdf', verified: true },
+      ],
+    })
+
+    const cases: Array<{ job: Job; cv: boolean; expectedPrefix: string; expectedCompany: string; expectedTitle: string }> = [
+      {
+        job: {
+          id: 'job-slash-aiml',
+          title: 'AI/ML Engineer',
+          company: 'North/South Inc.: R&D',
+          url: 'https://example.org/jobs/aiml',
+          source: 'fixture',
+          location: 'Remote',
+          description: 'Python and SQL experience.',
+        },
+        cv: false,
+        expectedPrefix: 'Resume_',
+        expectedCompany: 'North_South_Inc_R_D',
+        expectedTitle: 'AI_ML_Engineer',
+      },
+      {
+        job: {
+          id: 'job-slash-uiux',
+          title: 'UI/UX Designer',
+          company: 'Pixel/Craft: Studio',
+          url: 'https://example.org/jobs/uiux-slash',
+          source: 'fixture',
+          location: 'Remote',
+          description: 'TypeScript and React UI work.',
+        },
+        cv: true,
+        expectedPrefix: 'CV_',
+        expectedCompany: 'Pixel_Craft_Studio',
+        expectedTitle: 'UI_UX_Designer',
+      },
+      {
+        job: {
+          id: 'job-backslash-uiux',
+          title: 'UI\\UX Designer',
+          company: 'Pixel\\Craft: <Studio>*?',
+          url: 'https://example.org/jobs/uiux',
+          source: 'fixture',
+          location: 'Remote',
+          description: 'TypeScript and React UI work.',
+        },
+        cv: true,
+        expectedPrefix: 'CV_',
+        expectedCompany: 'Pixel_Craft_Studio',
+        expectedTitle: 'UI_UX_Designer',
+      },
+      {
+        job: {
+          id: 'job-reserved-only',
+          title: 'Node.js/API "Lead"|v2..',
+          company: '///\\\\:*?"<>|',
+          url: 'https://example.org/jobs/reserved',
+          source: 'fixture',
+          location: 'Remote',
+          description: 'TypeScript and Python.',
+        },
+        cv: false,
+        expectedPrefix: 'Resume_',
+        expectedCompany: 'company',
+        expectedTitle: 'Node_js_API_Lead_v2',
+      },
+    ]
+
+    for (const tc of cases) {
+      put(db, 'config', 'settings', { ...defaults, cover: true, cv: tc.cv } satisfies Settings)
+      const pkt = await draft(db, tc.job, async () => null)
+
+      assert.equal(pkt.files.length, 4, `Expected 4 exports for ${tc.job.id}`)
+      const names = pkt.files.map(f => f.name)
+      assert.equal(new Set(names).size, 4, `Expected 4 distinct filenames for ${tc.job.id}, got ${names.join(', ')}`)
+
+      const expectedNames = [
+        `${tc.expectedPrefix}${tc.expectedCompany}_${tc.expectedTitle}_v1.pdf`,
+        `${tc.expectedPrefix}${tc.expectedCompany}_${tc.expectedTitle}_v1.docx`,
+        `CoverLetter_${tc.expectedCompany}_${tc.expectedTitle}_v1.pdf`,
+        `CoverLetter_${tc.expectedCompany}_${tc.expectedTitle}_v1.docx`,
+      ]
+      assert.deepEqual(names, expectedNames)
+
+      for (const file of pkt.files) {
+        assert.match(file.name, /^[A-Za-z0-9_-]+\.(pdf|docx)$/)
+        assert.equal(file.url, `/api/files/${encodeURIComponent(pkt.id)}/${encodeURIComponent(file.name)}`)
+        const res = download(db, pkt.id, file.name)
+        assert.equal(res.status, 200, `Expected 200 downloading ${file.name}`)
+        assert.equal(res.headers.get('content-disposition'), `attachment; filename="${file.name}"`)
+        const bytes = new Uint8Array(await res.arrayBuffer())
+        assert.ok(bytes.byteLength > 0, `Expected non-empty bytes for ${file.name}`)
+        if (file.name.endsWith('.pdf')) {
+          const text = await extractPdfText(bytes)
+          assert.match(text, /evaluation scripts/i)
+        } else {
+          const text = await extractDocxText(bytes)
+          assert.match(text, /evaluation scripts/i)
+        }
+      }
+
+      // Crafted stripped/traversal filenames must not resolve.
+      assert.equal(download(db, pkt.id, 'ML_Engineer_v1.pdf').status, 404)
+      assert.equal(download(db, pkt.id, `../${names[0]}`).status, 404)
+      assert.equal(download(db, pkt.id, `AI/ML_Engineer_v1.pdf`).status, 404)
+    }
+  } finally {
+    db.close()
+  }
+})
+
+test('ATS match score reports insufficient job info when zero keywords are extracted and scores present criteria normally', async () => {
+  const { db } = setupTempEnv()
+  try {
+    const sparseJob: Job = {
+      id: 'job-no-keywords',
+      title: 'Office Coordinator',
+      company: 'Northwind Studio',
+      url: 'https://example.org/jobs/coordinator',
+      source: 'fixture',
+      location: 'Remote',
+      description: 'Help with daily office scheduling and general support tasks.',
+    }
+    const sparseKeywords = extractJobKeywords(sparseJob)
+    assert.deepEqual(sparseKeywords, [])
+
+    const zeroReport = analyzeAtsEvidence(sparseKeywords, [], 'Organized scheduling logs for weekly reviews.')
+    assert.equal(zeroReport.matchScore, null)
+    assert.deepEqual(zeroReport.matched, [])
+    assert.deepEqual(zeroReport.partial, [])
+    assert.deepEqual(zeroReport.missing, [])
+
+    // Present criteria: exact match (1), partial synonym (0.5), missing (0) => 1.5 / 3 = 50%
+    const presentReport = analyzeAtsEvidence(
+      [
+        { term: 'typescript', category: 'hard', priority: 'critical' },
+        { term: 'ci/cd', category: 'hard', priority: 'important' },
+        { term: 'kubernetes', category: 'hard', priority: 'important' },
+      ],
+      [
+        {
+          fact: { id: 'f1', text: 'Built automated checks in TypeScript with continuous integration pipelines.', source: 'resume.pdf', verified: true },
+          section: 'experience',
+          relevance: 5,
+          matchedTerms: ['typescript'],
+        },
+      ],
+      'Built automated checks in TypeScript with continuous integration pipelines.',
+    )
+    assert.equal(presentReport.matchScore, 50)
+    assert.deepEqual(presentReport.matched, ['TypeScript'])
+    assert.deepEqual(presentReport.partial, ['CI/CD'])
+    assert.deepEqual(presentReport.missing, ['Kubernetes'])
+
+    // End-to-end draft() output for missing vs present criteria.
+    saveProfile(db, {
+      files: [],
+      answers: {},
+      facts: [
+        { id: 'c1', text: 'Jordan Example | jordan@example.org', source: 'profile', verified: true },
+        { id: 'e1', text: 'Built TypeScript services and organized weekly scheduling logs.', source: 'resume.pdf', verified: true },
+      ],
+    })
+    put(db, 'config', 'settings', { ...defaults, cover: false, cv: false } satisfies Settings)
+
+    const sparsePacket = await draft(db, sparseJob, async () => null)
+    assert.match(sparsePacket.text, /^Match score: Not enough job information to score$/m)
+    assert.doesNotMatch(sparsePacket.text, /Match score:\s*\d+%/)
+
+    const criteriaJob: Job = {
+      id: 'job-with-keywords',
+      title: 'TypeScript Engineer',
+      company: 'Northwind Studio',
+      url: 'https://example.org/jobs/ts-eng',
+      source: 'fixture',
+      location: 'Remote',
+      description: 'Required: TypeScript and Kubernetes.',
+    }
+    const criteriaKeywords = extractJobKeywords(criteriaJob)
+    assert.ok(criteriaKeywords.length > 0)
+
+    const criteriaPacket = await draft(db, criteriaJob, async () => null)
+    assert.match(criteriaPacket.text, /^Match score: 50%$/m)
+    assert.doesNotMatch(criteriaPacket.text, /Not enough job information to score/)
   } finally {
     db.close()
   }

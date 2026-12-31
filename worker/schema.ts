@@ -52,6 +52,17 @@ export function ensureWorkerSchema(db:DB):void{
    proposed_value TEXT,
    created_at TEXT NOT NULL
   );
+  CREATE TABLE IF NOT EXISTS worker_pending_matches (
+   attention_id TEXT PRIMARY KEY,
+   alert_hash TEXT NOT NULL,
+   source TEXT NOT NULL,
+   event TEXT NOT NULL,
+   event_at TEXT NOT NULL,
+   due_at TEXT,
+   thread_id TEXT,
+   requisition_id TEXT,
+   created_at TEXT NOT NULL
+  );
   CREATE TABLE IF NOT EXISTS gmail_oauth_states (
    state_hash TEXT PRIMARY KEY,
    verifier_enc TEXT NOT NULL,

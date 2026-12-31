@@ -14,6 +14,7 @@ import {
   getGmailLink,
   humanizeApplicationStatus,
   humanizeSource,
+  localDateKey,
   safeHref,
 } from './format'
 import {
@@ -27,6 +28,14 @@ import {
 } from './icons'
 import { APPLICATION_STATUSES } from './types'
 import { useDialogFocus } from './use-dialog-focus'
+
+function localNoonIso(dateKey: string): string {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateKey.trim())
+  if (!match) return new Date().toISOString()
+  const [, year, month, day] = match
+  const localNoon = new Date(Number(year), Number(month) - 1, Number(day), 12, 0, 0, 0)
+  return Number.isNaN(localNoon.getTime()) ? new Date().toISOString() : localNoon.toISOString()
+}
 
 export function ApplicationsView() {
   const { state, loading, addManualApplication, correctApplication } = useBoard()
@@ -45,7 +54,8 @@ export function ApplicationsView() {
   const [manualLocation, setManualLocation] = useState('')
   const [manualSource, setManualSource] = useState('manual')
   const [manualStatus, setManualStatus] = useState<string>('applied')
-  const [manualDate, setManualDate] = useState(() => new Date().toISOString().slice(0, 10))
+  const [manualDate, setManualDate] = useState<string | undefined>(undefined)
+  const effectiveManualDate = manualDate ?? localDateKey(new Date())
   const [addingManual, setAddingManual] = useState(false)
 
   const [correctionStatus, setCorrectionStatus] = useState('')
@@ -104,7 +114,7 @@ export function ApplicationsView() {
         location: manualLocation.trim() || 'Unspecified',
       },
       status: manualStatus,
-      date: manualDate ? `${manualDate}T12:00:00.000Z` : new Date().toISOString(),
+      date: localNoonIso(effectiveManualDate),
     })
     setAddingManual(false)
     if (ok) {
@@ -114,6 +124,7 @@ export function ApplicationsView() {
       setManualLocation('')
       setManualSource('manual')
       setManualStatus('applied')
+      setManualDate(undefined)
       setManualOpen(false)
     }
   }
@@ -237,7 +248,7 @@ export function ApplicationsView() {
                 className="input mono"
                 type="date"
                 required
-                value={manualDate}
+                value={effectiveManualDate}
                 onChange={(e) => setManualDate(e.target.value)}
               />
             </label>

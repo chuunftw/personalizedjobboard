@@ -336,9 +336,157 @@ export function createAttention(
  return item
 }
 
+export function asAlertEvent(value?:string):AlertEvent{
+ return value&&value in EVENT_LABEL?(value as AlertEvent):'unknown'
+}
+
+export type MatchedAlertInput={
+ hash?:string
+ source:AlertSource
+ event:AlertEvent
+ date:string
+ due?:string
+ threadId?:string
+ requisitionId?:string
+ emailUrl?:string
+}
+
+export type MatchedAlertResult={
+ app:Application
+ changed:boolean
+ deduplicated:boolean
+ conflicts:number
+ deadlines:number
+ regressedSkipped:number
+}
+
+export function readPendingMatch(db:DB,attentionId:string):MatchedAlertInput|undefined{
+ const row=db.prepare(
+  'SELECT alert_hash,source,event,event_at,due_at,thread_id,requisition_id FROM worker_pending_matches WHERE attention_id=?',
+ ).get(attentionId)
+ if(!row) return undefined
+ const rawSource=String(row.source)
+ const source:AlertSource=rawSource==='linkedin'||rawSource==='indeed'?rawSource:'email'
+ const threadId=row.thread_id?String(row.thread_id):undefined
+ return {
+  hash:String(row.alert_hash),
+  source,
+  event:asAlertEvent(String(row.event)),
+  date:String(row.event_at),
+  due:row.due_at?String(row.due_at):undefined,
+  threadId,
+  requisitionId:row.requisition_id?String(row.requisition_id):undefined,
+  emailUrl:safeGmailUrl(threadId),
+ }
+}
+
 export function deleteAttention(db:DB,id:string):void{
  db.prepare('DELETE FROM records WHERE bucket=? AND id=?').run('attention',id)
  db.prepare('DELETE FROM worker_attention_meta WHERE attention_id=?').run(id)
+ db.prepare('DELETE FROM worker_pending_matches WHERE attention_id=?').run(id)
+}
+
+export function applyMatchedAlert(
+ db:DB,
+ app:Application,
+ input:MatchedAlertInput,
+ nowIso:string,
+):MatchedAlertResult{
+ const current=get<Application>(db,'applications',app.id,app)
+ recordAppIdentifiers(db,current,input.threadId,input.requisitionId)
+
+ const sourceLabel=SOURCE_LABEL[input.source]
+ const eventLabel=EVENT_LABEL[input.event]
+ const dayKey=input.date.slice(0,10)
+ const semanticKey=`${current.id}:${input.event}:${dayKey}`
+ const writeDedup=()=>{
+  if(!input.hash) return
+  db.prepare('INSERT OR REPLACE INTO worker_alert_dedup(alert_hash,semantic_key,source,event,app_id,event_at,processed_at) VALUES(?,?,?,?,?,?,?)')
+   .run(input.hash,semanticKey,input.source,input.event,current.id,input.date,nowIso)
+ }
+
+ // 2. Semantic dedup (same app + event + UTC day)
+ const dupSemantic=db.prepare('SELECT 1 FROM worker_alert_dedup WHERE semantic_key=?').get(semanticKey)
+ if(dupSemantic&&!input.due){
+  writeDedup()
+  return {app:current,changed:false,deduplicated:true,conflicts:0,deadlines:0,regressedSkipped:0}
+ }
+
+ const eventMs=new Date(input.date).getTime()
+ const currentMs=new Date(current.updated).getTime()
+ const isOlder=!Number.isNaN(eventMs)&&!Number.isNaN(currentMs)&&eventMs<currentMs-CLOCK_SKEW_MS
+ let changed=false
+ let conflicts=0
+ let deadlines=0
+ let regressedSkipped=0
+
+ if(input.event!=='unknown'){
+  if(OUTCOME_SET.has(input.event)){
+   if(!current.outcome){
+    if(isOlder){
+     regressedSkipped++
+    }else{
+     current.outcome=input.event
+     current.updated=input.date
+     current.events=[...current.events,{at:input.date,text:`${eventLabel} (${sourceLabel})`,...(input.emailUrl?{emailUrl:input.emailUrl}:{})}]
+     changed=true
+    }
+   }else if(current.outcome!==input.event){
+    // Never overwrite existing outcome; route both newer and older conflicting outcomes to review.
+    const timingNote=isOlder?'an older':'a newer'
+    const created=createAttention(db,{
+     kind:'resolve_conflict',
+     dedupKey:`conflict:${current.id}:${current.outcome}:${input.event}`,
+     title:`Outcome conflict · ${current.job.company}`,
+     detail:`Existing outcome "${current.outcome}" conflicts with ${timingNote} "${input.event}" update for ${current.job.title} (${sourceLabel}).`,
+     action:'resolve_conflict',
+     applicationId:current.id,
+     url:input.emailUrl,
+     options:[current.outcome,input.event],
+     proposedValue:input.event,
+     now:nowIso,
+    })
+    if(created) conflicts++
+    if(isOlder) regressedSkipped++
+   }
+  }else if(!dupSemantic){
+   const curRank=STAGE_RANK[current.status]??0
+   const nextRank=STAGE_RANK[input.event]??0
+   if(isOlder||nextRank<=curRank){
+    regressedSkipped++
+   }else{
+    current.status=input.event
+    current.updated=input.date
+    current.events=[...current.events,{at:input.date,text:`${eventLabel} (${sourceLabel})`,...(input.emailUrl?{emailUrl:input.emailUrl}:{})}]
+    changed=true
+   }
+  }
+ }
+
+ if(changed){
+  put(db,'applications',current.id,current)
+ }
+
+ // Stated deadlines -> actionable attention tasks (never raw email text)
+ if(input.due){
+  const dueDay=input.due.slice(0,10)
+  const created=createAttention(db,{
+   kind:'deadline',
+   dedupKey:`deadline:${current.id}:${input.event}:${dueDay}`,
+   title:`${eventLabel} deadline · ${current.job.company}`,
+   detail:`Action due by ${dueDay} for ${current.job.title} (detected via ${sourceLabel}).`,
+   action:'deadline',
+   due:input.due,
+   applicationId:current.id,
+   url:input.emailUrl||current.job.url,
+   options:['done'],
+   now:nowIso,
+  })
+  if(created) deadlines++
+ }
+
+ writeDedup()
+ return {app:current,changed,deduplicated:false,conflicts,deadlines,regressedSkipped}
 }
 
 type MatchResult=
@@ -547,18 +695,34 @@ export function processAlerts(
    if(match.kind==='ambiguous'){
     const ids=match.candidates.map(c=>c.id).sort()
     const dedupKey=`ambiguous:${parsed.hash.slice(0,24)}`
-    createAttention(db,{
+    const created=createAttention(db,{
      kind:'review_match',
      dedupKey,
      title:`Ambiguous alert match · ${eventLabel}`,
      detail:`A ${sourceLabel} ${eventLabel.toLowerCase()} (${parsed.date.slice(0,10)}) could not be assigned cleanly because ${match.reason}. Choose the application or ignore.`,
      action:'review_match',
+     due:parsed.due,
      url:parsed.emailUrl,
      options:[...ids,'ignore'],
      candidateIds:ids,
      proposedValue:parsed.event,
      now:nowIso,
     })
+    if(created){
+     db.prepare(
+      'INSERT INTO worker_pending_matches(attention_id,alert_hash,source,event,event_at,due_at,thread_id,requisition_id,created_at) VALUES(?,?,?,?,?,?,?,?,?)',
+     ).run(
+      created.id,
+      parsed.hash,
+      parsed.source,
+      parsed.event,
+      parsed.date,
+      parsed.due??null,
+      parsed.threadId??null,
+      parsed.requisitionId??null,
+      nowIso,
+     )
+    }
     db.prepare('INSERT INTO worker_alert_dedup(alert_hash,semantic_key,source,event,app_id,event_at,processed_at) VALUES(?,?,?,?,?,?,?)')
      .run(parsed.hash,null,parsed.source,parsed.event,null,parsed.date,nowIso)
     result.ambiguous++
@@ -590,92 +754,14 @@ export function processAlerts(
    }
 
    // Matched to a specific application
-   const app=get<Application>(db,'applications',match.app.id,match.app)
-   recordAppIdentifiers(db,app,parsed.threadId,parsed.requisitionId)
-
-   // 2. Semantic dedup (same app + event + UTC day)
-   const dayKey=parsed.date.slice(0,10)
-   const semanticKey=`${app.id}:${parsed.event}:${dayKey}`
-   const dupSemantic=db.prepare('SELECT 1 FROM worker_alert_dedup WHERE semantic_key=?').get(semanticKey)
-   if(dupSemantic&&!parsed.due){
-    db.prepare('INSERT INTO worker_alert_dedup(alert_hash,semantic_key,source,event,app_id,event_at,processed_at) VALUES(?,?,?,?,?,?,?)')
-     .run(parsed.hash,semanticKey,parsed.source,parsed.event,app.id,parsed.date,nowIso)
+   const matched=applyMatchedAlert(db,match.app,parsed,nowIso)
+   if(matched.deduplicated){
     result.deduplicated++
     continue
    }
-
-   const eventMs=new Date(parsed.date).getTime()
-   const currentMs=new Date(app.updated).getTime()
-   const isOlder=!Number.isNaN(eventMs)&&!Number.isNaN(currentMs)&&eventMs<currentMs-CLOCK_SKEW_MS
-   let appChanged=false
-
-   if(parsed.event!=='unknown'){
-    if(OUTCOME_SET.has(parsed.event)){
-     if(!app.outcome){
-      if(isOlder){
-       result.regressedSkipped++
-      }else{
-       app.outcome=parsed.event
-       app.updated=parsed.date
-       app.events=[...app.events,{at:parsed.date,text:`${eventLabel} (${sourceLabel})`,...(parsed.emailUrl?{emailUrl:parsed.emailUrl}:{})}]
-       appChanged=true
-      }
-     }else if(app.outcome!==parsed.event){
-      // Never overwrite existing outcome; route both newer and older conflicting outcomes to review.
-      const timingNote=isOlder?'an older':'a newer'
-      const created=createAttention(db,{
-       kind:'resolve_conflict',
-       dedupKey:`conflict:${app.id}:${app.outcome}:${parsed.event}`,
-       title:`Outcome conflict · ${app.job.company}`,
-       detail:`Existing outcome "${app.outcome}" conflicts with ${timingNote} "${parsed.event}" update for ${app.job.title} (${sourceLabel}).`,
-       action:'resolve_conflict',
-       applicationId:app.id,
-       url:parsed.emailUrl,
-       options:[app.outcome,parsed.event],
-       proposedValue:parsed.event,
-       now:nowIso,
-      })
-      if(created) result.conflicts++
-      if(isOlder) result.regressedSkipped++
-     }
-    }else if(!dupSemantic){
-     const curRank=STAGE_RANK[app.status]??0
-     const nextRank=STAGE_RANK[parsed.event]??0
-     if(isOlder||nextRank<=curRank){
-      result.regressedSkipped++
-     }else{
-      app.status=parsed.event
-      app.updated=parsed.date
-      app.events=[...app.events,{at:parsed.date,text:`${eventLabel} (${sourceLabel})`,...(parsed.emailUrl?{emailUrl:parsed.emailUrl}:{})}]
-      appChanged=true
-     }
-    }
-   }
-
-   if(appChanged){
-    put(db,'applications',app.id,app)
-   }
-
-   // Stated deadlines -> actionable attention tasks (never raw email text)
-   if(parsed.due){
-    const dueDay=parsed.due.slice(0,10)
-    const created=createAttention(db,{
-     kind:'deadline',
-     dedupKey:`deadline:${app.id}:${parsed.event}:${dueDay}`,
-     title:`${eventLabel} deadline · ${app.job.company}`,
-     detail:`Action due by ${dueDay} for ${app.job.title} (detected via ${sourceLabel}).`,
-     action:'deadline',
-     due:parsed.due,
-     applicationId:app.id,
-     url:parsed.emailUrl||app.job.url,
-     options:['done'],
-     now:nowIso,
-    })
-    if(created) result.deadlines++
-   }
-
-   db.prepare('INSERT INTO worker_alert_dedup(alert_hash,semantic_key,source,event,app_id,event_at,processed_at) VALUES(?,?,?,?,?,?,?)')
-    .run(parsed.hash,semanticKey,parsed.source,parsed.event,app.id,parsed.date,nowIso)
+   result.conflicts+=matched.conflicts
+   result.deadlines+=matched.deadlines
+   result.regressedSkipped+=matched.regressedSkipped
    result.matched++
    result.processed++
    result.processedAlerts.push(toSanitizedAlert(parsed))

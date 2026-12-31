@@ -91,7 +91,7 @@ function buildFilterChips(filters: BoardFilters): FilterChip[] {
       clear: (f) => ({ ...f, minPay: undefined, exclusivePay: false }),
     })
   }
-  if (filters.allowUnknown === false) {
+  if (filters.allowUnknown === false && !filters.strict) {
     chips.push({
       label: 'Hide unknown pay',
       clear: (f) => ({ ...f, allowUnknown: true }),
@@ -674,31 +674,40 @@ export function FindJobsView() {
                 </div>
 
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
-                  <div style={{ display: 'flex', gap: 16, flexWrap: 'wrap' }}>
-                    <label className="checkbox-row">
-                      <input
-                        type="checkbox"
-                        checked={Boolean(draftFilters.exclusivePay)}
-                        onChange={(e) => updateFilter({ exclusivePay: e.target.checked })}
-                      />
-                      <span>Strictly over minimum pay</span>
-                    </label>
-                    <label className="checkbox-row">
-                      <input
-                        type="checkbox"
-                        checked={draftFilters.allowUnknown !== false}
-                        onChange={(e) => updateFilter({ allowUnknown: e.target.checked })}
-                      />
-                      <span>Include unknown pay</span>
-                    </label>
-                    <label className="checkbox-row">
-                      <input
-                        type="checkbox"
-                        checked={Boolean(draftFilters.strict)}
-                        onChange={(e) => updateFilter({ strict: e.target.checked })}
-                      />
-                      <span>Strict filter match</span>
-                    </label>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                    <div style={{ display: 'flex', gap: 16, flexWrap: 'wrap' }}>
+                      <label className="checkbox-row">
+                        <input
+                          type="checkbox"
+                          checked={Boolean(draftFilters.exclusivePay)}
+                          onChange={(e) => updateFilter({ exclusivePay: e.target.checked })}
+                        />
+                        <span>Strictly over minimum pay</span>
+                      </label>
+                      <label className="checkbox-row">
+                        <input
+                          type="checkbox"
+                          checked={!draftFilters.strict && draftFilters.allowUnknown !== false}
+                          disabled={Boolean(draftFilters.strict)}
+                          aria-describedby={draftFilters.strict ? 'find-unknown-pay-hint' : undefined}
+                          onChange={(e) => updateFilter({ allowUnknown: e.target.checked })}
+                        />
+                        <span>Include unknown pay</span>
+                      </label>
+                      <label className="checkbox-row">
+                        <input
+                          type="checkbox"
+                          checked={Boolean(draftFilters.strict)}
+                          onChange={(e) => updateFilter({ strict: e.target.checked })}
+                        />
+                        <span>Strict filter match</span>
+                      </label>
+                    </div>
+                    {draftFilters.strict && (
+                      <p id="find-unknown-pay-hint" className="field-hint" style={{ margin: 0 }}>
+                        Strict mode excludes jobs missing values for active filters, including pay, currency, or period. Turn off strict mode to include unknown pay.
+                      </p>
+                    )}
                   </div>
                   <div style={{ display: 'flex', gap: 8 }}>
                     <button

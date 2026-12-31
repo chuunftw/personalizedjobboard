@@ -357,7 +357,7 @@ export function parseAlertLeads(alerts: Alert[]): Job[] {
         if (!normalized || !isJobLeadUrl(normalized) || seen.has(normalized)) continue
 
         const withoutUrl = line.replace(rawUrl, '').replace(/[()[\]]/g, '').trim()
-        const headerText = withoutUrl.length >= 6
+        const headerText = withoutUrl.length >= 6 || (withoutUrl && line.includes(`(${rawUrl})`))
           ? withoutUrl
           : (contextLines.find(l => /\s+(?:[-–—|·])\s+/.test(l)) ?? contextLines[0] ?? '')
         const parsed = parseLeadHeaderLine(headerText)
@@ -372,7 +372,10 @@ export function parseAlertLeads(alerts: Alert[]): Job[] {
             location = nextLine
           }
         }
-        const desc = [...contextLines, withoutUrl, nextLine].filter(Boolean).join(' ').trim()
+        // An inline listing starts at the link. Earlier lines can belong to the previous job or email greeting.
+        const details = headerText === withoutUrl ? [withoutUrl] : contextLines
+        if (company !== parsed.company || location !== parsed.location) details.push(nextLine)
+        const desc = details.filter(Boolean).join(' ').trim()
 
         seen.add(normalized)
         jobs.push(enrichJob({

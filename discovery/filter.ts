@@ -1,4 +1,6 @@
-import type { Filters, Job, Model } from '../core/types'
+import { createHash } from 'node:crypto'
+import { get, put, settings, type DB } from '../core/store'
+import type { Filters, Job, Model, Profile, Settings } from '../core/types'
 import {
   FAMILY_KEYWORDS,
   detectFamilies,
@@ -680,67 +682,299 @@ export function keywordScore(job: Job, query: string, filters: Filters): { score
   return { score: Math.max(0, Math.min(100, score)), evidence }
 }
 
+const FIT_SCORES_BUCKET = 'fit_scores'
+
+export type FitScoreProvenance = 'semantic' | 'keyword'
+
+export type FitScoreEntry = {
+  version: 1
+  key: string
+  jobId: string
+  score: number
+  provenance: FitScoreProvenance
+  provider: string
+  model: string
+  updatedAt: string
+}
+
+export type FitScoreResult = {
+  score: number
+  provenance: FitScoreProvenance
+  reason: string
+  evidence: string[]
+  cached: boolean
+}
+
+export type RankOptions = {
+  db?: DB
+  env?: Record<string, string | undefined>
+}
+
+export function effectiveSearchQuery(query: string, filters: Filters): string {
+  return query.trim() || filters.query?.trim() || ''
+}
+
+function normalizeStringList(values?: string[]): string[] {
+  if (!values?.length) return []
+  return [...new Set(values.map(v => normalizeToken(v)).filter(Boolean))].sort()
+}
+
+function providerIdentity(cfg: Settings, env: Record<string, string | undefined> = process.env): { provider: string; model: string } {
+  const provider = cfg.provider === 'openai' || cfg.provider === 'gemini' ? cfg.provider : 'mock'
+  const rawModel = provider === 'openai'
+    ? env.OPENAI_MODEL?.trim()
+    : provider === 'gemini'
+      ? env.GEMINI_MODEL?.trim()
+      : ''
+  return { provider, model: rawModel || 'default' }
+}
+
+function profileFingerprint(db: DB): { id: string; text: string }[] {
+  const prof = get<Profile>(db, 'profile', 'current', { facts: [], answers: {}, files: [] })
+  return (prof.facts ?? [])
+    .filter(f => f && f.verified && !f.conflict && typeof f.text === 'string' && f.text.trim().length > 0)
+    .map(f => ({ id: String(f.id), text: f.text.trim().replace(/\s+/g, ' ') }))
+    .sort((a, b) => a.id.localeCompare(b.id) || a.text.localeCompare(b.text))
+}
+
+function computeFitScoreKey(
+  identity: { provider: string; model: string },
+  effectiveQuery: string,
+  filters: Filters,
+  profileFacts: { id: string; text: string }[],
+  job: Job,
+): string {
+  const payload = {
+    v: 1,
+    provider: identity.provider,
+    model: identity.model,
+    query: effectiveQuery,
+    families: normalizeStringList(filters.families),
+    profile: profileFacts,
+    job: {
+      id: job.id,
+      title: job.title,
+      company: job.company,
+      location: job.location,
+      mode: job.mode ?? null,
+      term: job.term ?? null,
+      employment: job.employment ?? null,
+      level: job.level ?? null,
+      pay: job.pay ?? null,
+      currency: job.currency ?? null,
+      period: job.period ?? null,
+      posted: job.posted ?? null,
+      description: job.description ?? null,
+    },
+  }
+  return `fit-${createHash('sha256').update(JSON.stringify(payload)).digest('hex')}`
+}
+
+export function fitScoreCacheKey(
+  db: DB,
+  job: Job,
+  query: string,
+  filters: Filters,
+  env?: Record<string, string | undefined>,
+): string {
+  return computeFitScoreKey(
+    providerIdentity(settings(db), env),
+    effectiveSearchQuery(query, filters),
+    filters,
+    profileFingerprint(db),
+    job,
+  )
+}
+
+function readFitScore(db: DB, key: string, jobId: string): FitScoreEntry | null {
+  try {
+    const entry = get<FitScoreEntry | null>(db, FIT_SCORES_BUCKET, key, null)
+    if (!entry || entry.version !== 1 || entry.key !== key || entry.jobId !== jobId) return null
+    if (typeof entry.score !== 'number' || !Number.isFinite(entry.score)) return null
+    if (entry.provenance !== 'semantic' && entry.provenance !== 'keyword') return null
+    return {
+      ...entry,
+      score: Math.max(0, Math.min(100, Math.round(entry.score))),
+    }
+  } catch {
+    return null
+  }
+}
+
+function writeFitScore(
+  db: DB,
+  key: string,
+  jobId: string,
+  score: number,
+  provenance: FitScoreProvenance,
+  identity: { provider: string; model: string },
+): void {
+  const entry: FitScoreEntry = {
+    version: 1,
+    key,
+    jobId,
+    score: Math.max(0, Math.min(100, Math.round(score))),
+    provenance,
+    provider: identity.provider,
+    model: identity.model,
+    updatedAt: new Date().toISOString(),
+  }
+  put(db, FIT_SCORES_BUCKET, key, entry)
+}
+
+async function fetchModelScores(
+  model: Model,
+  effectiveQuery: string,
+  jobs: Job[],
+): Promise<Record<string, number> | null> {
+  if (jobs.length === 0) return {}
+  try {
+    const response = await model('rank', {
+      query: effectiveQuery,
+      jobs: jobs.map(j => ({
+        id: j.id,
+        title: j.title,
+        company: j.company,
+        location: j.location,
+        mode: j.mode,
+        term: j.term,
+        employment: j.employment,
+        level: j.level,
+        description: j.description?.slice(0, 1200),
+      })),
+    })
+    if (response && typeof response === 'object' && 'scores' in response) {
+      const rawScores = (response as { scores?: unknown }).scores
+      if (rawScores && typeof rawScores === 'object' && !Array.isArray(rawScores)) {
+        const valid: Record<string, number> = {}
+        for (const [id, val] of Object.entries(rawScores as Record<string, unknown>)) {
+          if (typeof val === 'number' && Number.isFinite(val)) {
+            valid[id] = Math.max(0, Math.min(100, Math.round(val)))
+          }
+        }
+        return valid
+      }
+    }
+  } catch {
+    return null
+  }
+  return null
+}
+
+function formatScoreReason(score: number, provenance: FitScoreProvenance): string {
+  return provenance === 'semantic'
+    ? `Semantic rank: ${score}/100 (model)`
+    : `Keyword rank: ${score}/100`
+}
+
+async function resolveFitScores(
+  jobs: Job[],
+  query: string,
+  filters: Filters,
+  model?: Model,
+  opts?: RankOptions,
+): Promise<Map<string, FitScoreResult>> {
+  const results = new Map<string, FitScoreResult>()
+  if (jobs.length === 0) return results
+
+  const effectiveQuery = effectiveSearchQuery(query, filters)
+  const db = opts?.db
+  const identity = db ? providerIdentity(settings(db), opts?.env) : null
+  const profileFacts = db ? profileFingerprint(db) : null
+
+  const cacheKeys = new Map<string, string>()
+  const cachedById = new Map<string, FitScoreEntry>()
+  for (const job of jobs) {
+    if (db && identity && profileFacts) {
+      const key = computeFitScoreKey(identity, effectiveQuery, filters, profileFacts, job)
+      cacheKeys.set(job.id, key)
+      const hit = readFitScore(db, key, job.id)
+      if (hit && hit.provenance === 'semantic') {
+        cachedById.set(job.id, hit)
+      }
+    }
+  }
+
+  let freshScores: Record<string, number> | null = null
+  const jobsToRank = jobs.filter(j => !cachedById.has(j.id))
+
+  if (jobsToRank.length > 0 && typeof model === 'function') {
+    freshScores = await fetchModelScores(model, effectiveQuery, jobsToRank)
+    if (freshScores && db && identity) {
+      for (const job of jobsToRank) {
+        if (!Object.prototype.hasOwnProperty.call(freshScores, job.id)) continue
+        const key = cacheKeys.get(job.id)
+        if (key) writeFitScore(db, key, job.id, freshScores[job.id], 'semantic', identity)
+      }
+    }
+  }
+
+  for (const job of jobs) {
+    const fallback = keywordScore(job, effectiveQuery, filters)
+    const freshScore = freshScores && Object.prototype.hasOwnProperty.call(freshScores, job.id)
+      ? freshScores[job.id]
+      : undefined
+    const cached = cachedById.get(job.id)
+
+    let score: number
+    let provenance: FitScoreProvenance
+    let fromCache = false
+    if (freshScore !== undefined) {
+      score = freshScore
+      provenance = 'semantic'
+    } else if (cached) {
+      score = cached.score
+      provenance = cached.provenance
+      fromCache = true
+    } else {
+      score = fallback.score
+      provenance = 'keyword'
+    }
+
+    results.set(job.id, {
+      score,
+      provenance,
+      reason: formatScoreReason(score, provenance),
+      evidence: fallback.evidence,
+      cached: fromCache,
+    })
+  }
+
+  return results
+}
+
+export async function fitScore(
+  db: DB,
+  job: Job,
+  query: string,
+  filters: Filters,
+  opts?: { model?: Model; env?: Record<string, string | undefined> },
+): Promise<FitScoreResult> {
+  const map = await resolveFitScores([job], query, filters, opts?.model, {
+    db,
+    env: opts?.env,
+  })
+  return map.get(job.id)!
+}
+
 export async function rankJobs(
   jobs: Job[],
   reasonsById: Map<string, string[]>,
   query: string,
   filters: Filters,
   model?: Model,
+  opts?: RankOptions,
 ): Promise<Job[]> {
   if (jobs.length === 0) return []
 
-  let modelScores: Record<string, number> | null = null
-  if (model) {
-    try {
-      const response = await model('rank', {
-        query: query || filters.query || '',
-        jobs: jobs.map(j => ({
-          id: j.id,
-          title: j.title,
-          company: j.company,
-          location: j.location,
-          mode: j.mode,
-          term: j.term,
-          employment: j.employment,
-          level: j.level,
-          description: j.description?.slice(0, 1200),
-        })),
-      })
-      if (response && typeof response === 'object' && 'scores' in response) {
-        const rawScores = (response as { scores?: unknown }).scores
-        if (rawScores && typeof rawScores === 'object' && !Array.isArray(rawScores)) {
-          const valid: Record<string, number> = {}
-          for (const [id, val] of Object.entries(rawScores as Record<string, unknown>)) {
-            if (typeof val === 'number' && Number.isFinite(val)) {
-              valid[id] = Math.max(0, Math.min(100, Math.round(val)))
-            }
-          }
-          modelScores = valid
-        }
-      }
-    } catch {
-      modelScores = null
-    }
-  }
+  const scores = await resolveFitScores(jobs, query, filters, model, opts)
 
   const ranked = jobs.map(job => {
-    const fallback = keywordScore(job, query || filters.query || '', filters)
-    const modelScore = modelScores && Object.prototype.hasOwnProperty.call(modelScores, job.id)
-      ? modelScores[job.id]
-      : undefined
-    const finalScore = modelScore !== undefined ? modelScore : fallback.score
-
-    const reasons = [...(reasonsById.get(job.id) ?? [])]
-    if (modelScore !== undefined) {
-      reasons.push(`Semantic rank: ${modelScore}/100 (model)`)
-    } else {
-      reasons.push(`Keyword rank: ${fallback.score}/100`)
-    }
-    reasons.push(...fallback.evidence)
-
+    const fit = scores.get(job.id)!
+    const reasons = [...(reasonsById.get(job.id) ?? []), fit.reason, ...fit.evidence]
     return {
       ...job,
-      score: finalScore,
+      score: fit.score,
       reasons: [...new Set(reasons)],
     }
   })

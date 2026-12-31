@@ -30,6 +30,7 @@ import {
   readPacketFile,
   safeSegment,
   sanitizeFileName,
+  sanitizeFileSegment,
   sha256Hex,
   writeImmutablePacketFile,
   writeOriginal,
@@ -465,8 +466,10 @@ export async function draft(db: DB, job: Job, model: Model): Promise<Packet> {
   const version = existingForJob.length + 1
   const jobSlug = safeSegment(job.id).slice(0, 24)
   const packetId = `pkt-${jobSlug}-v${version}-${sha256Hex(`${job.id}:${version}:${Date.now()}:${Math.random()}`).slice(0, 8)}`
+  const companySeg = sanitizeFileSegment(job.company, 'company', 28)
+  const titleSeg = sanitizeFileSegment(job.title, 'role', 28)
   const basePrefix = sanitizeFileName(
-    `${finalResume.variant === 'cv' ? 'CV' : 'Resume'}_${job.company}_${job.title}_v${version}`,
+    `${finalResume.variant === 'cv' ? 'CV' : 'Resume'}_${companySeg}_${titleSeg}_v${version}`,
   )
 
   const filesToWrite: Array<{ name: string; bytes: Uint8Array }> = []
@@ -493,7 +496,7 @@ export async function draft(db: DB, job: Job, model: Model): Promise<Packet> {
 
   // Render cover letter PDF & DOCX when included (fail closed if unreadable or out of order)
   if (includeCover && finalCoverParagraphs.length > 0) {
-    const coverPrefix = sanitizeFileName(`CoverLetter_${job.company}_${job.title}_v${version}`)
+    const coverPrefix = sanitizeFileName(`CoverLetter_${companySeg}_${titleSeg}_v${version}`)
     const coverTitle = `Cover Letter - ${job.title} at ${job.company}`
     const contactPlain = finalResume.contactLines.map(c => c.text)
 
@@ -530,7 +533,9 @@ export async function draft(db: DB, job: Job, model: Model): Promise<Packet> {
     finalResumeText,
     '',
     'ATS EVIDENCE REVIEW',
-    `Match score: ${ats.matchScore}%`,
+    ats.matchScore === null
+      ? 'Match score: Not enough job information to score'
+      : `Match score: ${ats.matchScore}%`,
     `Matched (${ats.matched.length}): ${ats.matched.join(', ') || 'none'}`,
     `Partial (${ats.partial.length}): ${ats.partial.join(', ') || 'none'}`,
     `Missing (${ats.missing.length}): ${ats.missing.join(', ') || 'none'}`,

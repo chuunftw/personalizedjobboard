@@ -285,6 +285,48 @@ test('paste validates URL safety, strips tracking params, extracts fields, and d
   db.close()
 })
 
+test('paste detects remote test/qa roles in description without false positives or negated matches', () => {
+  const db = openStore(':memory:')
+  const cases: Array<[description: string, mode: string | undefined, location: string]> = [
+    ['Remote test role', 'Remote', 'Remote'],
+    ['This is a remote test role for our QA team.', 'Remote', 'Remote'],
+    ['Remote QA position supporting web releases.', 'Remote', 'Remote'],
+    ['Remote role is not limited to NY', 'Remote', 'Remote'],
+    ['Remote role', 'Remote', 'Remote'],
+    ['Remote position', 'Remote', 'Remote'],
+    ['Fully remote engineering team.', 'Remote', 'Remote'],
+    ['Work remotely from anywhere.', 'Remote', 'Remote'],
+    ['Remote support role based on-site', 'On-site', 'Unspecified'],
+    ['Remote desktop support role for enterprise workstations.', undefined, 'Unspecified'],
+    ['Experience with remote desktop and VPN tools required.', undefined, 'Unspecified'],
+    ['Remote desktop test role validating thin clients.', undefined, 'Unspecified'],
+    ['Remote control role for warehouse robotics.', undefined, 'Unspecified'],
+    ['This is not a remote test role.', 'On-site', 'Unspecified'],
+    ['Not a remote role.', 'On-site', 'Unspecified'],
+    ['Non-remote test role.', 'On-site', 'Unspecified'],
+    ['Never a remote test role.', 'On-site', 'Unspecified'],
+    ['No remote role offered.', 'On-site', 'Unspecified'],
+    ['Remote work is not available.', 'On-site', 'Unspecified'],
+    ['Remote test role is not available for this team.', undefined, 'Unspecified'],
+    ['Remote role is not available.', undefined, 'Unspecified'],
+    ['Remote role is unavailable.', undefined, 'Unspecified'],
+    ['Hybrid role with two days in office; remote test role flexibility.', 'Hybrid', 'Unspecified'],
+  ]
+
+  for (const [i, [description, expectedMode, expectedLocation]] of cases.entries()) {
+    const job = paste(db, {
+      url: `https://example.org/jobs/mode-case-${i}`,
+      title: `Engineer ${i}`,
+      company: `Co ${i}`,
+      description,
+    })
+    assert.equal(job.mode, expectedMode, `mode mismatch for: ${description}`)
+    assert.equal(job.location, expectedLocation, `location mismatch for: ${description}`)
+  }
+
+  db.close()
+})
+
 test('search parses plain-English query, enforces all explicit criteria in code, and clarifies ambiguity', async () => {
   const db = openStore(':memory:')
   const now = daysAgoIso(2)
@@ -583,7 +625,8 @@ test('injected model enhances semantic ranking and search filters, with null fal
   assert.equal(res.jobs[0].score, 95)
   assert.ok(res.jobs[0].reasons?.some(r => /Semantic rank: 95\/100 \(model\)/.test(r)))
 
-  // Null model fallback still ranks deterministically with evidence reasons.
+  // Null model fallback still ranks deterministically with evidence reasons (on a cold cache).
+  db.prepare('DELETE FROM records WHERE bucket = ?').run('fit_scores')
   const nullModel: Model = async () => null
   const fallbackRes = await search(db, 'software engineering internship summer 2027', { minPay: 30, currency: 'USD', period: 'hour', region: 'US' }, true, nullModel)
   assert.equal(fallbackRes.jobs.length, 2)
@@ -597,7 +640,8 @@ test('injected model enhances semantic ranking and search filters, with null fal
   const minScoreRes = await search(db, 'software engineering internship summer 2027', { minPay: 30, currency: 'USD', period: 'hour', region: 'US', minScore: 80 }, true, model)
   assert.deepEqual(minScoreRes.jobs.map(j => j.id), ['j-platform'])
 
-  // Throwing model falls back cleanly to keyword ranking.
+  // Throwing model falls back cleanly to keyword ranking (on a cold cache).
+  db.prepare('DELETE FROM records WHERE bucket = ?').run('fit_scores')
   const throwingModel: Model = async () => { throw new Error('provider down') }
   const throwRes = await search(db, 'software engineering internship summer 2027', { minPay: 30, currency: 'USD', period: 'hour', region: 'US' }, true, throwingModel)
   assert.equal(throwRes.jobs.length, 2)

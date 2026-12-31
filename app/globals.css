@@ -540,6 +540,16 @@ textarea {
   margin: 0;
 }
 
+.checkbox-row:has(input:disabled) {
+  color: var(--text-muted);
+  cursor: not-allowed;
+}
+
+.checkbox-row input[type="checkbox"]:disabled {
+  cursor: not-allowed;
+  opacity: 0.6;
+}
+
 .checkbox-grid {
   display: flex;
   flex-wrap: wrap;

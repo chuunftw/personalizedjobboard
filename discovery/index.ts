@@ -255,7 +255,7 @@ export async function search(
     clarifications.push(`Excluded jobs due to unknown fields (${summary}). Enable inclusive mode (allowUnknown: true) to review them.`)
   }
 
-  const ranked = await rankJobs(passed, reasonsById, query, effectiveFilters, model)
+  const ranked = await rankJobs(passed, reasonsById, query, effectiveFilters, model, { db })
   return {
     jobs: ranked,
     filters: effectiveFilters,
@@ -264,7 +264,18 @@ export async function search(
 }
 
 export { isAllowedFeedUrl, parseFeedUrl, type ParsedFeed, type FeedKind } from './safety'
-export { parseQuery, evaluateJob, keywordScore } from './filter'
+export {
+  parseQuery,
+  evaluateJob,
+  keywordScore,
+  fitScore,
+  fitScoreCacheKey,
+  effectiveSearchQuery,
+  type FitScoreProvenance,
+  type FitScoreEntry,
+  type FitScoreResult,
+  type RankOptions,
+} from './filter'
 export { enrichJob, isDuplicateJob, mergeJobs, extractTerm, extractPay, extractRegionEligibility } from './normalize'
 export type { DiscoveryMeta } from './normalize'
 export type { FetchLike } from './feeds'
